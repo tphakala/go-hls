@@ -79,7 +79,7 @@ Tests need no audio hardware; only the interop tests need an external tool.
 
 ## Commands
 
-The Go version in `go.mod` is a floor (`go 1.27.0`, forced by go-m4a); never pin a patch version. CI uses setup-go with `'1.27'` and `check-latest: true`, so it always runs the newest 1.27.x. The golangci-lint version is pinned in `.github/workflows/ci.yml` (`GOLANGCI_LINT_VERSION`).
+The Go version in `go.mod` (`go 1.27.0`) is a floor, since go-m4a requires Go 1.27; never pin a patch version. CI uses setup-go with `'1.27'` and `check-latest: true`, so it always runs the newest 1.27.x. The golangci-lint version is pinned in `.github/workflows/ci.yml` (`GOLANGCI_LINT_VERSION`).
 
 ```
 task build      # go build ./...
