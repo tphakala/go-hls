@@ -71,7 +71,7 @@ Root tests: `stream_test.go`, `segment_test.go`, `playlist_test.go`, `errors_tes
 Tests need no audio hardware; only the interop tests need an external tool.
 
 - **Regression tests.** New behaviour gets a test. A bug fix gets a regression test that fails before the fix. A test must be able to fail: break the line it pins and confirm it fails.
-- **Fake codec.** `fake_test.go` implements `FrameEncoder` and a `Codec` for the root tests. go-m4a rejects an all-zero or deferred FLAC STREAMINFO for fragmented output and cross-checks its sample rate against the writer config, so the fake must emit a populated 34-byte STREAMINFO matching the configured rate and channels.
+- **Fake codec.** `fake_test.go` implements `FrameEncoder` and a `Codec` for the root tests. go-m4a rejects an all-zero or deferred FLAC STREAMINFO for fragmented output, cross-checks its sample rate and channel count against the writer config and rejects a bit depth below 4, so the fake must emit a populated 34-byte STREAMINFO with the configured rate and channels and a valid bit depth.
 - **Interop with ffmpeg.** `aachls/interop_test.go` decodes go-hls's own output with ffmpeg and ffprobe. They skip when ffmpeg is absent; the Linux CI leg installs it. Correlation checks use a chirp, not a fixed tone: a fixed tone is periodic on a scale much shorter than the 1024-sample AAC access unit, so a dropped frame would realign the phase and still pass. The lag search is bounded (`interopMaxLag`) because a full-rate sweep makes the `-race` run too slow.
 - **Fuzzing.** `FuzzParseSegmentName` and `FuzzSegmentNameRoundTrip` (root), `FuzzHandlerPath` (`hlshttp`). A `-fuzz` pattern that matches nothing passes without running, so run a new target in the package that defines it. Crashers are committed as seeds under `testdata/fuzz`.
 - **Architectures.** CI also runs the suite as a `GOARCH=386` binary (without `-race`, which is 64-bit only), because size and offset arithmetic must hold on 32-bit.
@@ -79,7 +79,7 @@ Tests need no audio hardware; only the interop tests need an external tool.
 
 ## Commands
 
-The Go version in `go.mod` is a floor (`go 1.27.0`, forced by go-m4a); never pin a patch version. CI uses setup-go with `'1.27'` and `check-latest: true`, so it always runs the newest 1.27.x. The golangci-lint version is pinned in `.github/workflows/ci.yml` (`GOLANGCI_LINT_VERSION`).
+The Go version in `go.mod` (`go 1.27.0`) is a floor, since go-m4a requires Go 1.27; never pin a patch version. CI uses setup-go with `'1.27'` and `check-latest: true`, so it always runs the newest 1.27.x. The golangci-lint version is pinned in `.github/workflows/ci.yml` (`GOLANGCI_LINT_VERSION`).
 
 ```
 task build      # go build ./...
