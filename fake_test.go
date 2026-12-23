@@ -13,13 +13,14 @@ import (
 // actually codec neutral rather than merely claiming to be.
 //
 // go-m4a's FLAC path is used for the container side because it is the least
-// constrained: it accepts any positive sample rate, only length-checks its
-// STREAMINFO, and has no priming of its own, so the test can vary frame size
-// and encoder delay independently of what any real codec would do.
+// constrained: it accepts every sample rate Config allows, needs only a valid
+// STREAMINFO (see fakeFLACStreamInfo), and has no priming of its own, so the
+// test can vary frame size and encoder delay independently of what any real
+// codec would do.
 
 const (
-	// flacStreamInfoLen is the fixed size of a FLAC STREAMINFO metadata block,
-	// which is all go-m4a validates about it.
+	// flacStreamInfoLen is the fixed size of a FLAC STREAMINFO metadata block.
+	// go-m4a also checks the sample rate, channel count and bit depth inside it.
 	flacStreamInfoLen = 34
 
 	// fakeAUBytesPerSample sizes a fake access unit so segments have a
@@ -154,9 +155,10 @@ func (f *fakeEncoder) DecoderConfig() []byte { return fakeFLACStreamInfo(f.sampl
 
 // fakeFLACStreamInfo builds a populated 34-byte FLAC STREAMINFO. go-m4a's
 // fragmented writer rejects an all-zero block (it cannot defer STREAMINFO and
-// needs the finalized block up front) and cross-checks the declared sample
-// rate against the WriterConfig, so the fake must hand it a real block whose
-// rate and channel count agree with the configured stream.
+// needs the finalized block up front), cross-checks the declared sample rate
+// and channel count against the WriterConfig, and rejects a bit depth below 4,
+// so the fake must hand it a real block that agrees with the configured stream
+// and declares its 16-bit depth.
 func fakeFLACStreamInfo(sampleRate, channels int) []byte {
 	si := make([]byte, flacStreamInfoLen)
 	const blockSize = 1024
