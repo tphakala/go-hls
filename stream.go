@@ -53,24 +53,26 @@ const (
 	// segment length instead of pinning to the package default.
 	//
 	// Half a segment is the useful boundary: smaller divergences are absorbed
-	// as drift (see driftCorrectionShift), while a jump larger than this means
-	// real audio is missing and a player that decoded straight through would
-	// report a wall-clock time that never happened.
+	// as drift (see maxDriftDivisor), while after a jump larger than this a
+	// player that decoded straight through would report a wall-clock time that
+	// never happened.
 	defaultStallGapFraction = 2
 
-	// driftCorrectionShift sets how fast the projected sample clock is pulled
-	// back toward the timestamps actually arriving, as a right shift of the
-	// observed difference (4 => one sixteenth per write).
+	// maxDriftDivisor sets how fast the timeline follows audio that falls behind
+	// its timestamps, and how fast the published times follow any correction: by
+	// at most one thousandth of the audio it applies to (1000 ppm).
 	//
-	// Without this the projection only ever advances by sample count, so any
-	// difference between the source's sample clock and wall clock accumulates
+	// Without a correction the projection only ever advances by sample count, so
+	// any difference between the source's sample clock and wall clock accumulates
 	// forever. A commodity 100 ppm crystal reaches a one-second divergence in
-	// under three hours, which would then be reported as a stall on a
-	// perfectly healthy stream. Correcting a fraction per write absorbs that
-	// steady error while leaving a genuine step change well above the
-	// threshold on the write that carries it, because the threshold is tested
-	// before the correction is applied.
-	driftCorrectionShift = 4
+	// under three hours, which would then be reported as a stall on a perfectly
+	// healthy stream.
+	//
+	// The limit is what separates drift from loss. 1000 ppm covers a crystal
+	// plus the 500 ppm at which ntpd slews the wall clock. Audio that falls
+	// behind faster than that is being lost, so its divergence has to keep
+	// growing until it reaches the stall threshold and is declared.
+	maxDriftDivisor = 1000
 )
 
 // Fails to compile if a MaxSegmentDuration segment at MaxSampleRate would not
@@ -129,14 +131,16 @@ type Stats struct {
 	Discontinuities uint64
 
 	// LastSegmentPDT is the wall-clock start of the most recently cut segment,
-	// zero before the first cut. A value that stops advancing means segments
-	// have stopped being cut, which is what a liveness monitor should watch.
+	// zero before the first cut. It follows the timestamps given to Write, so it
+	// jumps when the system clock is stepped. To see whether segments are still
+	// being cut, watch Segments, which only grows.
 	LastSegmentPDT time.Time
 
-	// DriftCorrection is the cumulative adjustment applied to the projected
-	// sample clock. A value that keeps growing in one direction means the
-	// source is delivering audio persistently slower or faster than real time,
-	// which is absorbed silently and would otherwise be invisible.
+	// DriftCorrection is the total adjustment made to the projected sample clock
+	// to follow the timestamps. It rises when audio falls behind them, by at most
+	// a thousandth of the audio written, and drops when audio arrives early. A
+	// slow source clock and a small loss now and then look the same here; a
+	// source that loses more also shows up in Discontinuities.
 	DriftCorrection time.Duration
 
 	// Failed reports that an encode error has latched the stream unusable.
@@ -189,13 +193,7 @@ type Stream struct {
 	// Stats stays lock free; both are still written only under mu, so the write
 	// side needs no compare-and-swap.
 	//
-	// driftCorrection, in nanoseconds, is the total the projected sample clock
-	// has been nudged toward the arriving timestamps. It only grows in one
-	// direction while a source runs persistently fast or slow, so a caller
-	// watching it can tell steady clock error (bounded, harmless) from
-	// sustained audio loss (unbounded), which the stall threshold alone cannot
-	// distinguish because the absorber is what stops the latter from ever
-	// reaching it.
+	// driftCorrection is Stats.DriftCorrection, in nanoseconds.
 	driftCorrection atomic.Int64
 	failed          atomic.Bool
 
@@ -240,6 +238,11 @@ type Stream struct {
 	segClock sampleClock
 	inClock  sampleClock
 
+	// driftClock gives the drift correction each write may carry; see
+	// maxDriftDivisor. It is a clock for the remainder: a thousandth of a very
+	// short write is less than the nanosecond a Duration can hold.
+	driftClock sampleClock
+
 	// nextSeq is the sequence number the next cut segment will take.
 	nextSeq uint64
 
@@ -251,6 +254,10 @@ type Stream struct {
 	// currently accumulating; lastSegmentPDT is that of the last one cut.
 	segPDT         time.Time
 	lastSegmentPDT time.Time
+
+	// pendingDrift is the drift correction not yet applied to segPDT. It waits
+	// for a cut, because segPDT belongs to audio that has already arrived.
+	pendingDrift time.Duration
 
 	// nextSampleTime is the wall-clock time the next incoming sample is
 	// expected to carry. Comparing it against the timestamp that actually
@@ -377,6 +384,7 @@ func New(cfg *Config) (*Stream, error) {
 		frameBytes:         cfg.Channels * bytesPerSample,
 		segClock:           sampleClock{rate: rate},
 		inClock:            sampleClock{rate: rate},
+		driftClock:         sampleClock{rate: rate * maxDriftDivisor},
 	}
 	s.emit = s.appendAccessUnit
 	s.appendSegment = frag.AppendSegment
@@ -461,8 +469,19 @@ func (s *Stream) audioErr(err error) error {
 // sample count alone would be wrong for a monitoring system: a source that
 // stalls and resumes produces no samples for the gap, so every later timestamp
 // would be early by the length of the stall, permanently and silently. When
-// the divergence exceeds MaxStallGap the stream declares a discontinuity and
-// re-anchors to ts; smaller divergences are absorbed as clock drift.
+// the audio falls behind by more than MaxStallGap the stream declares a
+// discontinuity, unless there is no audio yet to set apart, and re-anchors to
+// ts. Smaller delays are absorbed as clock drift, at up to one thousandth of the
+// audio written, so a source that steadily loses more than that reaches
+// MaxStallGap and declares a discontinuity too.
+//
+// Audio that arrives early, like the backlog after a network stall, is followed
+// at once, but the published times catch up with it only by a thousandth of
+// each segment. A write that is early by more than MaxStallGap breaks the
+// timeline like a late one.
+//
+// Only the wall clock reading of ts is used, so a step of the system clock looks
+// like audio that arrives late or early.
 //
 // An encode failure latches the stream: the timeline cannot be reconciled with
 // audio that was consumed but never encoded, so every later Write is refused
@@ -485,13 +504,17 @@ func (s *Stream) Write(pcm []byte, ts time.Time) error {
 		return validationErr("hls: PCM length %d is not a multiple of the %d-byte sample frame", len(pcm), s.frameBytes)
 	}
 
-	if err := s.syncTimeline(ts); err != nil {
+	samples := len(pcm) / s.frameBytes
+
+	// Round(0) drops the monotonic reading time.Now attaches. Sub prefers that
+	// reading when both times carry one, which would hide a wall clock step.
+	if err := s.syncTimeline(ts.Round(0), s.driftClock.advance(samples)); err != nil {
 		return err
 	}
 
 	// Project where the following frame should start before encoding, so the
 	// projection is unaffected by how the encoder buffers this input.
-	s.nextSampleTime = s.nextSampleTime.Add(s.inClock.advance(len(pcm) / s.frameBytes))
+	s.nextSampleTime = s.nextSampleTime.Add(s.inClock.advance(samples))
 
 	if err := s.enc.EncodeInterleaved(pcm, s.emit); err != nil {
 		s.failed.Store(true)
@@ -502,8 +525,8 @@ func (s *Stream) Write(pcm []byte, ts time.Time) error {
 
 // syncTimeline anchors the stream on its first write and, on later writes,
 // decides whether the incoming timestamp represents ordinary drift or a real
-// break in the source.
-func (s *Stream) syncTimeline(ts time.Time) error {
+// break in the source. driftLimit is how much of a delay counts as drift.
+func (s *Stream) syncTimeline(ts time.Time, driftLimit time.Duration) error {
 	if !s.started {
 		s.started = true
 		s.segPDT = ts
@@ -517,11 +540,17 @@ func (s *Stream) syncTimeline(ts time.Time) error {
 	// as no gap at all and let the largest possible jump through unnoticed.
 	gap := ts.Sub(s.nextSampleTime)
 	if gap >= -s.maxStallGap && gap <= s.maxStallGap {
-		// Within tolerance: pull the projection a fraction of the way toward
-		// the observed time so a steady clock difference cannot accumulate
-		// into a false stall.
-		s.nextSampleTime = s.nextSampleTime.Add(gap >> driftCorrectionShift)
-		s.driftCorrection.Add(int64(gap >> driftCorrectionShift))
+		// Within tolerance: pull the projection toward the observed time so a
+		// steady clock difference cannot accumulate into a false stall.
+		//
+		// Only late audio can be lost audio, so only that correction is limited.
+		// Early audio is a backlog after a network stall, or a burst. Followed
+		// less than fully, the rest of it would reach the threshold and break
+		// the timeline again.
+		correction := min(gap, driftLimit)
+		s.nextSampleTime = s.nextSampleTime.Add(correction)
+		s.pendingDrift += correction
+		s.driftCorrection.Add(int64(correction))
 		return nil
 	}
 
@@ -541,9 +570,11 @@ func (s *Stream) syncTimeline(ts time.Time) error {
 			return fmt.Errorf("%w: %w", ErrFailed, err)
 		}
 	}
-	s.pendingBreak = true
+	// Before the first segment there is nothing to be discontinuous with.
+	s.pendingBreak = s.nextSeq > 0
 	s.segPDT = ts
 	s.nextSampleTime = ts
+	s.pendingDrift = 0
 	return nil
 }
 
@@ -616,11 +647,15 @@ func (s *Stream) cutSegment() error {
 	})
 	s.pendingBreak = false
 
-	// The next segment starts exactly where this one ended. Durations are
-	// exact, so accumulating PDT this way stays locked to the sample timeline
-	// until a discontinuity re-anchors it to wall clock.
+	// The next segment starts where this one ended, plus the drift corrected
+	// since the last cut. The limit applies again here, in both directions,
+	// because one Write can earn more correction than the segment it cuts may
+	// carry, and it is what keeps PDT moving forward.
+	driftLimit := duration / maxDriftDivisor
+	drift := min(max(s.pendingDrift, -driftLimit), driftLimit)
+	s.pendingDrift -= drift
 	s.lastSegmentPDT = s.segPDT
-	s.segPDT = s.segPDT.Add(duration)
+	s.segPDT = s.segPDT.Add(duration + drift)
 	s.nextSeq++
 	s.pendingSamples = 0
 
@@ -693,8 +728,10 @@ func (s *Stream) Close() error {
 	// polling.
 	defer s.publishView(true)
 
+	// A stream that never got audio has nothing to flush. Its encoder may still
+	// emit priming, which would become a segment with no capture time.
 	var flushErr error
-	if !s.failed.Load() {
+	if s.started && !s.failed.Load() {
 		flushErr = s.enc.Flush(s.emit)
 		if flushErr == nil && s.pendingSamples > 0 {
 			flushErr = s.cutSegment()
