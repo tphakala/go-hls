@@ -36,12 +36,12 @@ const (
 	segmentContentType  = "video/iso.segment"
 
 	// revalidate lets a cache store a response but not reuse it without asking.
-	// No max-age is short enough instead: a restart takes seconds, and the new
-	// stream then reuses the URLs of the old one.
+	// No max-age is short enough instead, since a restart takes seconds.
 	revalidate = "no-cache"
 
-	// noStore is for the playlist, which changes on every segment cut, and for
-	// a 404, which caches may otherwise keep after the segment has been cut.
+	// noStore is for everything else: the playlist, which changes on every
+	// segment cut, and a 404, which caches may otherwise keep after the segment
+	// has been cut.
 	noStore = "no-store"
 )
 
@@ -66,6 +66,7 @@ func NewHandler(s *hls.Stream) http.Handler {
 }
 
 func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", noStore) // replyCacheable overrides it
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -74,7 +75,6 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/")
 	switch name {
 	case PlaylistName:
-		w.Header().Set("Cache-Control", noStore)
 		reply(w, r, []byte(h.s.Playlist()), playlistContentType)
 	case hls.InitSegmentName:
 		h.replyCacheable(w, r, h.s.InitSegment(), initContentType)
@@ -84,23 +84,18 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// attempts and non-canonical zero-padded names, falls through to 404.
 		seq, ok := hls.ParseSegmentName(name)
 		if !ok {
-			notFound(w, r)
+			http.NotFound(w, r)
 			return
 		}
 		seg, ok := h.s.Segment(seq)
 		if !ok {
 			// Evicted from the window, or not yet cut. A client that fell
 			// behind treats the 404 as its signal to resync via the playlist.
-			notFound(w, r)
+			http.NotFound(w, r)
 			return
 		}
 		h.replyCacheable(w, r, seg.Data, segmentContentType)
 	}
-}
-
-func notFound(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", noStore)
-	http.NotFound(w, r)
 }
 
 // replyCacheable writes a resource that stays the same for the life of the
@@ -117,21 +112,14 @@ func (h handler) replyCacheable(w http.ResponseWriter, r *http.Request, body []b
 
 // cachedBy reports whether the If-None-Match of r names the handler's ETag.
 //
+// h.etag includes its quotes, and a tag cannot contain one, so finding it
+// anywhere in the header is a match of a whole tag. That covers lists, and the
+// W/ that a proxy puts before the tag when it compresses a response.
+//
 // http.ServeContent would evaluate the header too, but it also serves ranges.
-// Splitting at every comma is safe although a foreign tag may contain one: a
-// tag cannot contain a quote, so no part of it can equal the handler's.
 func (h handler) cachedBy(r *http.Request) bool {
-	for _, header := range r.Header.Values("If-None-Match") {
-		for tag := range strings.SplitSeq(header, ",") {
-			tag = strings.TrimSpace(tag)
-			// The comparison is the weak one of RFC 9110 section 13.1.2: a proxy
-			// that compresses a response marks its tag with W/.
-			if tag == "*" || strings.TrimPrefix(tag, "W/") == h.etag {
-				return true
-			}
-		}
-	}
-	return false
+	tags := strings.Join(r.Header.Values("If-None-Match"), ",")
+	return tags == "*" || strings.Contains(tags, h.etag)
 }
 
 // reply writes one complete in-memory resource.
