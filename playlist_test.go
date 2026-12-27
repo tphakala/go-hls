@@ -23,6 +23,7 @@ func TestRenderPlaylistGolden(t *testing.T) {
 #EXT-X-INDEPENDENT-SEGMENTS
 #EXT-X-TARGETDURATION:2
 #EXT-X-MEDIA-SEQUENCE:7
+#EXT-X-DISCONTINUITY-SEQUENCE:0
 #EXT-X-MAP:URI="init.mp4"
 #EXT-X-PROGRAM-DATE-TIME:2026-07-21T12:00:00.000Z
 #EXTINF:2.005333,
@@ -34,8 +35,8 @@ segment8.m4s
 	assert.Equal(t, want, renderPlaylist(r, 2, false))
 }
 
-// TestRenderPlaylistWithDiscontinuityGolden covers the tags that only appear
-// once a source has stalled and the earlier segments have scrolled away.
+// TestRenderPlaylistWithDiscontinuityGolden covers EXT-X-DISCONTINUITY and a
+// discontinuity sequence above zero, which appear once a source has stalled.
 func TestRenderPlaylistWithDiscontinuityGolden(t *testing.T) {
 	t.Parallel()
 
@@ -86,6 +87,7 @@ func TestRenderPlaylistEndedGolden(t *testing.T) {
 #EXT-X-INDEPENDENT-SEGMENTS
 #EXT-X-TARGETDURATION:2
 #EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-DISCONTINUITY-SEQUENCE:0
 #EXT-X-MAP:URI="init.mp4"
 #EXT-X-PROGRAM-DATE-TIME:2026-07-21T12:00:00.000Z
 #EXTINF:1.500000,
@@ -105,6 +107,7 @@ func TestRenderPlaylistEmptyGolden(t *testing.T) {
 #EXT-X-INDEPENDENT-SEGMENTS
 #EXT-X-TARGETDURATION:2
 #EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-DISCONTINUITY-SEQUENCE:0
 #EXT-X-MAP:URI="init.mp4"
 `
 	assert.Equal(t, want, renderPlaylist(newSegmentWindow(6, DefaultSegmentDuration), 2, false))
