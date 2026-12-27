@@ -83,7 +83,22 @@ func TestNewClosesEncoderWhenContainerInitFails(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.NotNil(t, enc, "the encoder should have been built before the container rejected the config")
-	assert.True(t, enc.closed, "New must Close the encoder it built when a later step fails")
+	assert.Equal(t, 1, enc.closes, "New must Close the encoder it built when a later step fails")
+}
+
+// TestNewClosesEncoderWhenTheCodecPanics: the caller gets no Stream, so nobody
+// else can close the encoder.
+func TestNewClosesEncoderWhenTheCodecPanics(t *testing.T) {
+	t.Parallel()
+	var enc *fakeEncoder
+	cfg := Config{
+		Codec:      newFakeCodec(&fakeCodecOptions{writerErr: errFakeEncoder, panics: true, captured: &enc}),
+		SampleRate: 48000,
+		Channels:   1,
+	}
+	require.PanicsWithValue(t, errFakeEncoder, func() { _, _ = New(&cfg) })
+	require.NotNil(t, enc, "the encoder should have been built before the panic")
+	assert.Equal(t, 1, enc.closes, "the encoder must be released")
 }
 
 // TestNewReportsBothErrorsWhenEncoderCloseAlsoFails covers the doubly-unhappy
@@ -99,6 +114,58 @@ func TestNewReportsBothErrorsWhenEncoderCloseAlsoFails(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, errFakeEncoder, "the original failure must be reported")
 	require.ErrorIs(t, err, errFakeClose, "the cleanup failure must also be reported")
+}
+
+// TestErrorFromEmitIsNotLost: whatever the encoder makes of an error from emit,
+// Write and Close must report it, and nothing after the lost audio may be
+// published.
+func TestErrorFromEmitIsNotLost(t *testing.T) {
+	t.Parallel()
+
+	// failNextCut makes one segment cut fail and the later ones succeed.
+	failNextCut := func(s *Stream) {
+		cut := s.appendSegment
+		s.appendSegment = func([]byte) ([]byte, error) {
+			s.appendSegment = cut
+			return nil, errFakeSegment
+		}
+	}
+
+	for _, tt := range []struct {
+		name      string
+		onEmitErr func(error) error
+	}{
+		{"ignored", func(error) error { return nil }},
+		{"replaced", func(error) error { return errFakeEncoder }},
+	} {
+		t.Run(tt.name+" in Write", func(t *testing.T) {
+			t.Parallel()
+			s := newTestStream(t, &fakeCodecOptions{onEmitErr: tt.onEmitErr})
+			failNextCut(s)
+
+			// Long enough for several segments after the cut that fails.
+			err := s.Write(silence(10*testRate, testChannels), testEpoch)
+			require.ErrorIs(t, err, ErrFailed)
+			require.ErrorIs(t, err, errFakeSegment)
+			assert.True(t, s.Stats().Failed)
+			assert.Zero(t, s.Stats().Segments)
+		})
+
+		t.Run(tt.name+" in Close", func(t *testing.T) {
+			t.Parallel()
+			var enc *fakeEncoder
+			s := newTestStream(t, &fakeCodecOptions{onEmitErr: tt.onEmitErr, tailSamples: aacFrame, captured: &enc})
+			// Fill the segment, so that the tail does not fit and forces a cut.
+			full := s.targetSamples / aacFrame * aacFrame
+			writeSamples(t, s, full, testEpoch)
+			require.Equal(t, full, s.pendingSamples)
+			failNextCut(s)
+
+			require.ErrorIs(t, s.Close(), errFakeSegment)
+			assert.Zero(t, s.Stats().Segments)
+			assert.Equal(t, 1, enc.closes, "the encoder must be released once")
+		})
+	}
 }
 
 // TestPanicInWriteLatchesTheStream: a panic leaves the timeline ahead of the
@@ -131,7 +198,7 @@ func TestPanicInWriteLatchesTheStream(t *testing.T) {
 			assert.True(t, s.Stats().Failed)
 			require.ErrorIs(t, s.Write(silence(testRate, testChannels), at.Add(time.Second)), ErrFailed)
 			require.NoError(t, s.Close(), "Close must not flush an encoder that panicked")
-			assert.True(t, enc.closed, "the encoder must be released")
+			assert.Equal(t, 1, enc.closes, "the encoder must be released")
 		})
 	}
 }
@@ -146,7 +213,7 @@ func TestPanicInFlushStillEndsTheStream(t *testing.T) {
 	writeSamples(t, s, testRate, testEpoch)
 
 	require.PanicsWithValue(t, errFakeEncoder, func() { _ = s.Close() })
-	assert.True(t, enc.closed, "the encoder must be released")
+	assert.Equal(t, 1, enc.closes, "the encoder must be released")
 	assert.Contains(t, s.Playlist(), "#EXT-X-ENDLIST")
 	assert.False(t, s.Stats().Failed, "Failed is about Write, as after an error from Flush")
 	assert.NoError(t, s.Close(), "a second Close has nothing left to do")

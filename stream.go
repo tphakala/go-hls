@@ -1,6 +1,7 @@
 package hls
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"sync"
@@ -233,11 +234,15 @@ type Stream struct {
 	// syncTimeline permanently unexercised.
 	appendSegment func(dst []byte) ([]byte, error)
 
-	// emit is appendAccessUnit bound to this Stream, built once. Passing the
+	// emit is emitAccessUnit bound to this Stream, built once. Passing the
 	// method value directly would build a fresh closure on every Write, which
 	// escapes because it crosses an interface call, so it would be one heap
 	// allocation per audio frame for a value that never changes.
 	emit EmitFunc
+
+	// emitErr is the first error emit returned. It goes before what the encoder
+	// returns, because the encoder may ignore it or replace it with its own.
+	emitErr error
 
 	// targetSamples is the segment length in samples; a segment is cut before
 	// it would exceed this, never after. maxSegmentDuration is the same bound
@@ -327,7 +332,7 @@ func (c *sampleClock) advance(samples int) time.Duration {
 // New creates a live stream. It builds the encoder and the init segment up
 // front, so a caller that gets a Stream back has already had the codec
 // configuration validated.
-func New(cfg *Config) (*Stream, error) {
+func New(cfg *Config) (stream *Stream, err error) {
 	if cfg == nil {
 		return nil, errors.New("hls: config is nil")
 	}
@@ -348,20 +353,24 @@ func New(cfg *Config) (*Stream, error) {
 	if enc == nil {
 		return nil, fmt.Errorf("hls: codec %q built a nil encoder", cfg.Codec.Name)
 	}
+	// Without a Stream the caller cannot close the encoder. Deferred, so that it
+	// covers a panic in the codec or the container as well.
+	defer func() {
+		if stream == nil {
+			err = closeEncoderAndWrap(enc, err, cfg.Codec.Name)
+		}
+	}()
 
 	writerCfg, err := cfg.Codec.WriterConfig(encCfg, enc)
 	if err != nil {
-		return nil, closeEncoderAndWrap(enc, err, cfg.Codec.Name)
+		return nil, err
 	}
 
-	initSeg, err := m4a.InitSegment(writerCfg)
-	if err != nil {
-		return nil, closeEncoderAndWrap(enc, err, cfg.Codec.Name)
-	}
-
-	frag, err := m4a.NewFragmentWriter(writerCfg)
-	if err != nil {
-		return nil, closeEncoderAndWrap(enc, err, cfg.Codec.Name)
+	// Both check the configuration in the same way, so they fail together.
+	initSeg, initErr := m4a.InitSegment(writerCfg)
+	frag, fragErr := m4a.NewFragmentWriter(writerCfg)
+	if err := cmp.Or(initErr, fragErr); err != nil {
+		return nil, err
 	}
 
 	segmentDuration := cfg.SegmentDuration
@@ -386,14 +395,11 @@ func New(cfg *Config) (*Stream, error) {
 	// caller can act on.
 	switch {
 	case targetSamples < 1:
-		return nil, closeEncoderAndWrap(enc, fmt.Errorf(
-			"hls: %s at %d Hz is less than one sample per segment",
-			segmentDuration, cfg.SampleRate), cfg.Codec.Name)
+		return nil, fmt.Errorf("hls: %s at %d Hz is less than one sample per segment",
+			segmentDuration, cfg.SampleRate)
 	case cfg.Codec.MaxFrameSamples > 0 && targetSamples < cfg.Codec.MaxFrameSamples:
-		return nil, closeEncoderAndWrap(enc, fmt.Errorf(
-			"hls: %s at %d Hz gives a %d-sample segment, smaller than codec %q's %d-sample access unit",
-			segmentDuration, cfg.SampleRate, targetSamples, cfg.Codec.Name, cfg.Codec.MaxFrameSamples),
-			cfg.Codec.Name)
+		return nil, fmt.Errorf("hls: %s at %d Hz gives a %d-sample segment, smaller than codec %q's %d-sample access unit",
+			segmentDuration, cfg.SampleRate, targetSamples, cfg.Codec.Name, cfg.Codec.MaxFrameSamples)
 	}
 
 	s := &Stream{
@@ -411,7 +417,7 @@ func New(cfg *Config) (*Stream, error) {
 		inClock:            sampleClock{rate: rate},
 		driftClock:         sampleClock{rate: rate * maxDriftDivisor},
 	}
-	s.emit = s.appendAccessUnit
+	s.emit = s.emitAccessUnit
 	s.appendSegment = frag.AppendSegment
 	// Publish the first snapshot before the Stream is handed to anyone, so a
 	// reader never loads a nil view and a poll arriving before the first
@@ -438,9 +444,8 @@ func ceilSeconds(d time.Duration) int {
 	return secs
 }
 
-// closeEncoderAndWrap releases the encoder and wraps the error that ended its use, if
-// any, together with the one from closing it. New needs it for every failure after
-// the encoder is built, which would otherwise leak whatever the encoder holds.
+// closeEncoderAndWrap releases the encoder and wraps the error that ended its use,
+// if any, together with the one from closing it.
 func closeEncoderAndWrap(enc FrameEncoder, err error, codecName string) error {
 	closeErr := enc.Close()
 	switch {
@@ -481,9 +486,9 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// validationErr builds a caller-error with this package's message prefix, so
-// the many validate arms stay readable. Errors built here never latch the
-// stream; the caller's input was rejected before it changed anything.
+// validationErr builds an error with this package's message prefix, so the many
+// validate arms stay readable. One about Config or the arguments of Write never
+// latches the stream; the caller's input was rejected before it changed anything.
 func validationErr(format string, args ...any) error {
 	return fmt.Errorf(format, args...)
 }
@@ -578,7 +583,8 @@ func (s *Stream) Write(pcm []byte, ts time.Time) error {
 	s.followedTime = s.followedTime.Add(length)
 	s.lastTimestamp = ts
 
-	if err := s.enc.EncodeInterleaved(pcm, s.emit); err != nil {
+	err := s.enc.EncodeInterleaved(pcm, s.emit)
+	if err := cmp.Or(s.emitErr, err); err != nil {
 		return fmt.Errorf("%w: codec %q: %w", ErrFailed, s.codecName, err)
 	}
 	completed = true
@@ -664,11 +670,22 @@ func (s *Stream) syncTimeline(ts time.Time, length, driftLimit time.Duration) er
 	return nil
 }
 
+// emitAccessUnit is the EmitFunc handed to the encoder, so it runs with s.mu
+// already held; an implementation that called back into a Stream method from here
+// would deadlock.
+//
+// After an error it takes nothing more. An encoder that ignores the error would
+// otherwise have the units after the lost one published as if none were missing.
+func (s *Stream) emitAccessUnit(au []byte, samples int) error {
+	if s.emitErr == nil {
+		s.emitErr = s.appendAccessUnit(au, samples)
+	}
+	return s.emitErr
+}
+
 // appendAccessUnit buffers one coded access unit into the current segment,
 // cutting the current segment first when the unit would take it past the
-// target. It is the EmitFunc handed to the encoder, so it runs with s.mu
-// already held; an implementation that called back into a Stream method from
-// here would deadlock.
+// target.
 func (s *Stream) appendAccessUnit(au []byte, samples int) error {
 	if samples <= 0 || samples > s.targetSamples {
 		return validationErr("hls: encoder emitted an access unit of %d samples, want 1 to %d", samples, s.targetSamples)
@@ -788,7 +805,9 @@ func (s *Stream) publishView(ended bool) {
 }
 
 // Close drains the encoder, publishes whatever audio remains as a final
-// segment, and marks the playlist ended so clients stop polling.
+// segment, and marks the playlist ended so clients stop polling. Once the stream
+// has failed, it publishes no more audio. If draining the encoder or cutting the
+// last segment fails, it returns the error and the audio not yet published is lost.
 //
 // Closing twice is not an error, so a caller can Close on a deferred cleanup
 // path without tracking whether an earlier error path already did. A panic in the
@@ -827,7 +846,8 @@ func (s *Stream) Close() (err error) {
 	if !s.started || s.failed.Load() {
 		return nil
 	}
-	if err := s.enc.Flush(s.emit); err != nil {
+	flushErr := s.enc.Flush(s.emit)
+	if err := cmp.Or(s.emitErr, flushErr); err != nil {
 		return err
 	}
 	if s.pendingSamples > 0 {
