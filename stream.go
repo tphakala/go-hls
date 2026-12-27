@@ -240,8 +240,8 @@ type Stream struct {
 	// allocation per audio frame for a value that never changes.
 	emit EmitFunc
 
-	// emitErr is the first error emit returned. The stream keeps it because the
-	// encoder may not pass it on.
+	// emitErr is the first error emit returned. It goes before what the encoder
+	// returns, because the encoder may ignore it or replace it with its own.
 	emitErr error
 
 	// targetSamples is the segment length in samples; a segment is cut before
@@ -584,10 +584,7 @@ func (s *Stream) Write(pcm []byte, ts time.Time) error {
 	s.lastTimestamp = ts
 
 	err := s.enc.EncodeInterleaved(pcm, s.emit)
-	if err == nil {
-		err = s.emitErr
-	}
-	if err != nil {
+	if err := cmp.Or(s.emitErr, err); err != nil {
 		return fmt.Errorf("%w: codec %q: %w", ErrFailed, s.codecName, err)
 	}
 	completed = true
@@ -847,11 +844,9 @@ func (s *Stream) Close() (err error) {
 	if !s.started || s.failed.Load() {
 		return nil
 	}
-	if err := s.enc.Flush(s.emit); err != nil {
+	flushErr := s.enc.Flush(s.emit)
+	if err := cmp.Or(s.emitErr, flushErr); err != nil {
 		return err
-	}
-	if s.emitErr != nil {
-		return s.emitErr
 	}
 	if s.pendingSamples > 0 {
 		return s.cutSegment()

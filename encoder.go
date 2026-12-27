@@ -10,7 +10,7 @@ package hls
 // can pass the borrowed slice straight through.
 //
 // An encoder should stop at an error and return it. The stream takes no more access
-// units after one, and fails the Write or Close even if the encoder reports success.
+// units after one, and fails the Write or Close with it whatever the encoder returns.
 //
 // EmitFunc runs with the stream's lock already held, so it must not call back
 // into any Stream method. Go mutexes are not reentrant and doing so would

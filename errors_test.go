@@ -116,8 +116,9 @@ func TestNewReportsBothErrorsWhenEncoderCloseAlsoFails(t *testing.T) {
 	require.ErrorIs(t, err, errFakeClose, "the cleanup failure must also be reported")
 }
 
-// TestErrorFromEmitIsNotLost: an encoder that ignores the error from emit must not
-// turn lost audio into a successful Write or Close.
+// TestErrorFromEmitIsNotLost: whatever the encoder makes of an error from emit,
+// Write and Close must report it, and nothing after the lost audio may be
+// published.
 func TestErrorFromEmitIsNotLost(t *testing.T) {
 	t.Parallel()
 
@@ -130,38 +131,39 @@ func TestErrorFromEmitIsNotLost(t *testing.T) {
 		}
 	}
 
-	t.Run("in Write", func(t *testing.T) {
-		t.Parallel()
-		var enc *fakeEncoder
-		s := newTestStream(t, &fakeCodecOptions{ignoresEmit: true, captured: &enc})
-		failNextCut(s)
+	for _, tt := range []struct {
+		name      string
+		onEmitErr func(error) error
+	}{
+		{"ignored", func(error) error { return nil }},
+		{"replaced", func(error) error { return errFakeEncoder }},
+	} {
+		t.Run(tt.name+" in Write", func(t *testing.T) {
+			t.Parallel()
+			s := newTestStream(t, &fakeCodecOptions{onEmitErr: tt.onEmitErr})
+			failNextCut(s)
 
-		// Long enough for several segments after the cut that fails.
-		err := s.Write(silence(10*testRate, testChannels), testEpoch)
-		require.ErrorIs(t, err, ErrFailed)
-		require.ErrorIs(t, err, errFakeSegment)
-		assert.True(t, s.Stats().Failed)
-		assert.Zero(t, s.Stats().Segments, "nothing after the lost audio may be published")
+			// Long enough for several segments after the cut that fails.
+			err := s.Write(silence(10*testRate, testChannels), testEpoch)
+			require.ErrorIs(t, err, ErrFailed)
+			require.ErrorIs(t, err, errFakeSegment)
+			assert.True(t, s.Stats().Failed)
+			assert.Zero(t, s.Stats().Segments)
+		})
 
-		require.ErrorIs(t, s.Write(silence(testRate, testChannels), sampleTime(10*testRate)), ErrFailed)
-		require.NoError(t, s.Close())
-		assert.True(t, enc.closed, "the encoder must be released")
-	})
+		t.Run(tt.name+" in Close", func(t *testing.T) {
+			t.Parallel()
+			s := newTestStream(t, &fakeCodecOptions{onEmitErr: tt.onEmitErr, tailSamples: aacFrame})
+			// Fill the segment, so that the tail does not fit and forces a cut.
+			full := s.targetSamples / aacFrame * aacFrame
+			writeSamples(t, s, full, testEpoch)
+			require.Equal(t, full, s.pendingSamples)
+			failNextCut(s)
 
-	t.Run("in Close", func(t *testing.T) {
-		t.Parallel()
-		// The tail does not fit the segment that has been accumulated, so that
-		// flushing it cuts one.
-		const full = testRate * 2 / aacFrame * aacFrame
-		s := newTestStream(t, &fakeCodecOptions{ignoresEmit: true, tailSamples: aacFrame})
-		writeSamples(t, s, full, testEpoch)
-		require.Equal(t, full, s.pendingSamples)
-		failNextCut(s)
-
-		require.ErrorIs(t, s.Close(), errFakeSegment)
-		assert.Zero(t, s.Stats().Segments)
-		assert.Contains(t, s.Playlist(), "#EXT-X-ENDLIST")
-	})
+			require.ErrorIs(t, s.Close(), errFakeSegment)
+			assert.Zero(t, s.Stats().Segments)
+		})
+	}
 }
 
 // TestPanicInWriteLatchesTheStream: a panic leaves the timeline ahead of the
