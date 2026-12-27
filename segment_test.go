@@ -139,32 +139,34 @@ func TestWindowExposesNoSpareCapacity(t *testing.T) {
 }
 
 // windowSources are streams that differ in how many segments it takes to keep
-// three target durations listed. feed calls write once per piece of audio, with
-// its length in samples and how much audio was lost before it.
+// three target durations listed. kept is how much audio has to follow a segment
+// before the stream drops it. feed calls write once per piece of audio, with its
+// length in samples and how much audio was lost before it.
 var windowSources = []struct {
 	name         string
 	config       Config
 	frameSamples int
+	kept         time.Duration
 	feed         func(write func(samples int, lost time.Duration))
 }{
-	{"steady", Config{}, aacFrame, func(write func(int, time.Duration)) {
+	{"steady", Config{}, aacFrame, 28 * time.Second, func(write func(int, time.Duration)) {
 		for range 600 {
 			write(testRate/10, 0)
 		}
 	}},
 	// Segments of exactly the target duration, so that three are just enough.
-	{"window of one", Config{WindowSize: 1}, testRate / 50, func(write func(int, time.Duration)) {
+	{"window of one", Config{WindowSize: 1}, testRate / 50, 20 * time.Second, func(write func(int, time.Duration)) {
 		for range 600 {
 			write(testRate/10, 0)
 		}
 	}},
-	{"shortest segments", Config{SegmentDuration: MinSegmentDuration}, aacFrame, func(write func(int, time.Duration)) {
+	{"shortest segments", Config{SegmentDuration: MinSegmentDuration}, aacFrame, 6400 * time.Millisecond, func(write func(int, time.Duration)) {
 		for range 1000 {
 			write(aacFrame, 0)
 		}
 	}},
 	// Every break cuts a segment short, down to a single access unit.
-	{"breaks at random", Config{}, aacFrame, func(write func(int, time.Duration)) {
+	{"breaks at random", Config{}, aacFrame, 28 * time.Second, func(write func(int, time.Duration)) {
 		rnd := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // a fixed seed keeps the run repeatable
 		for range 5000 {
 			var lost time.Duration
@@ -174,7 +176,7 @@ var windowSources = []struct {
 			write(aacFrame*(1+rnd.IntN(8)), lost)
 		}
 	}},
-	{"breaks for a while", Config{}, aacFrame, func(write func(int, time.Duration)) {
+	{"breaks for a while", Config{}, aacFrame, 28 * time.Second, func(write func(int, time.Duration)) {
 		for i := range 3000 {
 			var lost time.Duration
 			if i >= 1000 && i < 1400 {
@@ -186,15 +188,16 @@ var windowSources = []struct {
 }
 
 // forEachCut feeds every one of windowSources to a stream of its own. It calls
-// start with the stream, and the function start returns with the view that each
-// cut publishes.
-func forEachCut(t *testing.T, start func(t *testing.T, s *Stream) (onCut func(*view))) {
+// start with the stream and the kept duration of the source, and the function start
+// returns with the view that each cut publishes.
+func forEachCut(t *testing.T, start func(t *testing.T, s *Stream, kept time.Duration) (onCut func(*view))) {
 	t.Helper()
-	for _, src := range windowSources {
+	for i := range windowSources {
+		src := &windowSources[i]
 		t.Run(src.name, func(t *testing.T) {
 			t.Parallel()
 			s := newTestStreamWithConfig(t, &fakeCodecOptions{frameSizes: []int{src.frameSamples}}, src.config)
-			onCut := start(t, s)
+			onCut := start(t, s, src.kept)
 			at, cuts := testEpoch, uint64(0)
 			src.feed(func(samples int, lost time.Duration) {
 				at = at.Add(lost)
@@ -223,7 +226,7 @@ func totalDuration(segments []Segment) (sum time.Duration) {
 func TestPlaylistKeepsThreeTargetDurations(t *testing.T) {
 	t.Parallel()
 
-	forEachCut(t, func(t *testing.T, s *Stream) func(*view) {
+	forEachCut(t, func(t *testing.T, s *Stream, _ time.Duration) func(*view) {
 		t.Helper()
 		size := s.segments.size
 		required := 3 * time.Duration(s.targetDuration) * time.Second
@@ -246,7 +249,7 @@ func TestPlaylistKeepsThreeTargetDurations(t *testing.T) {
 func TestSegmentOutlivesThePlaylist(t *testing.T) {
 	t.Parallel()
 
-	forEachCut(t, func(t *testing.T, s *Stream) func(*view) {
+	forEachCut(t, func(t *testing.T, s *Stream, kept time.Duration) func(*view) {
 		t.Helper()
 		var (
 			now    time.Duration // the audio cut so far
@@ -272,7 +275,7 @@ func TestSegmentOutlivesThePlaylist(t *testing.T) {
 					oldest = seq + 1
 				}
 			}
-			require.Less(t, totalDuration(v.served), s.segments.servedDuration+s.maxSegmentDuration, "memory must stay bounded")
+			require.Less(t, totalDuration(v.served), kept+s.maxSegmentDuration, "memory must stay bounded")
 		}
 	})
 }
