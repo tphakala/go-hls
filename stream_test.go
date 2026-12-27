@@ -784,9 +784,11 @@ func TestStallThresholdBoundary(t *testing.T) {
 			t.Parallel()
 			s := newTestStreamWithWindow(t, &fakeCodecOptions{frameSizes: []int{aacFrame}}, testWideWindow)
 
-			const first = testRate
-			writeSamples(t, s, first, testEpoch)
-			writeSamples(t, s, testRate*3, sampleTime(first).Add(tt.offset))
+			// Short writes, so that audio is early only because the clock was set
+			// back.
+			const interval = 100 * time.Millisecond
+			writeArrivals(t, s, interval, 0, time.Second, live)
+			writeArrivals(t, s, interval, time.Second, 4*time.Second, func(at time.Duration) time.Duration { return at + tt.offset })
 
 			var sawBreak bool
 			for _, seg := range s.segments.retained() {
@@ -1109,36 +1111,304 @@ func TestSteadyLossIsDeclared(t *testing.T) {
 	assert.Positive(t, s.Stats().Discontinuities, "steady audio loss must be declared")
 }
 
+// writeArrivals feeds the audio captured between from and to in writes of
+// interval, each stamped with the time arrival returns for it.
+func writeArrivals(t *testing.T, s *Stream, interval, from, to time.Duration, arrival func(at time.Duration) time.Duration) {
+	t.Helper()
+	samples := int(interval * testRate / time.Second)
+	for at := from; at < to; at += interval {
+		writeSamples(t, s, samples, testEpoch.Add(arrival(at)))
+	}
+}
+
+// live is the arrival of audio that is stamped with its capture time.
+func live(at time.Duration) time.Duration { return at }
+
 // TestBacklogAfterAStallIsNotAnotherStall: a source that stamps audio on arrival
 // delivers it faster than time passes while it catches up. Only the stall
 // itself may be declared, and audio lost later must still be.
 func TestBacklogAfterAStallIsNotAnotherStall(t *testing.T) {
 	t.Parallel()
 
-	// A partial correction keeps up with short writes and not with long ones.
-	for _, interval := range []time.Duration{20 * time.Millisecond, 500 * time.Millisecond} {
+	// The longest writes are longer than MaxStallGap, so each one of the backlog
+	// is early by more than that on its own.
+	for _, interval := range []time.Duration{20 * time.Millisecond, 500 * time.Millisecond, 1500 * time.Millisecond} {
 		t.Run(interval.String(), func(t *testing.T) {
+			t.Parallel()
+			s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+
+			writeArrivals(t, s, interval, 0, 9*time.Second, live)
+			// Six seconds without a write, then the backlog at five times real
+			// time, in uneven clumps.
+			writeArrivals(t, s, interval, 9*time.Second, 30*time.Second, func(at time.Duration) time.Duration {
+				caughtUp := 15*time.Second + (at-9*time.Second)/5
+				return max(at, caughtUp.Truncate(100*time.Millisecond))
+			})
+			// The audio is still ahead, which must not make this look like a clock
+			// that was set back.
+			writeArrivals(t, s, interval, 30*time.Second, 30*time.Second+interval, func(at time.Duration) time.Duration {
+				return at - 900*time.Millisecond
+			})
+			writeArrivals(t, s, interval, 30*time.Second+interval, 33*time.Second, live)
+			assert.Equal(t, uint64(1), s.Stats().Discontinuities, "neither the backlog nor a wrong timestamp is missing audio")
+
+			writeArrivals(t, s, interval, 36*time.Second, 45*time.Second, live)
+			assert.Equal(t, uint64(2), s.Stats().Discontinuities, "three lost seconds after a backlog must be declared")
+		})
+	}
+}
+
+// TestLeadOfABacklogFades: a backlog leaves the audio ahead of its timestamps,
+// which hides a loss and moves the published times ahead. Both must pass, even
+// when the source clock is a little fast and keeps pushing the audio ahead.
+func TestLeadOfABacklogFades(t *testing.T) {
+	t.Parallel()
+
+	const (
+		maxStallGap = 50 * time.Millisecond
+		interval    = 20 * time.Millisecond
+		stall       = 4 * maxStallGap
+		end         = 5 * time.Minute
+	)
+	s, err := New(&Config{
+		Codec:       newFakeCodec(&fakeCodecOptions{frameSizes: []int{aacFrame}}),
+		SampleRate:  testRate,
+		Channels:    testChannels,
+		WindowSize:  testWideWindow,
+		MaxStallGap: maxStallGap,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	// 100 ppm fast, with a backlog that arrives all at once.
+	fast := func(at time.Duration) time.Duration { return at - at/10_000 }
+	writeArrivals(t, s, interval, 0, 10*time.Second, fast)
+	writeArrivals(t, s, interval, 10*time.Second, 10*time.Second+stall, func(time.Duration) time.Duration {
+		return fast(10*time.Second + stall)
+	})
+	writeArrivals(t, s, interval, 10*time.Second+stall, end, fast)
+	require.Equal(t, uint64(1), s.Stats().Discontinuities, "only the stall is a break")
+
+	segs := s.segments.retained()
+	sample := 0
+	for _, seg := range segs[:len(segs)-1] {
+		sample += seg.Samples
+	}
+	captured := testEpoch.Add(fast(sampleTime(sample).Sub(testEpoch)))
+	// An access unit that spans the break belongs to the segment after it.
+	assert.WithinDuration(t, captured, segs[len(segs)-1].PDT, aacFrame*time.Second/testRate, "the published times must recover from the whole backlog")
+	assert.InDelta(t, fast(end)-end-stall, s.Stats().DriftCorrection, float64(maxStallGap), "the correction must count the whole backlog")
+
+	// Less than the lead the backlog had.
+	const loss = maxStallGap * 3 / 2
+	writeArrivals(t, s, interval, end+loss, end+5*time.Second, fast)
+	assert.Equal(t, uint64(2), s.Stats().Discontinuities, "a loss long after the backlog must be declared")
+}
+
+// TestLossRightAfterABacklogIsDeclared: the lead of a backlog hides a loss, but
+// with short writes not one that is clearly more than twice MaxStallGap.
+func TestLossRightAfterABacklogIsDeclared(t *testing.T) {
+	t.Parallel()
+
+	const interval = 20 * time.Millisecond
+	s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+	loss := 2*s.maxStallGap + 100*time.Millisecond
+
+	writeArrivals(t, s, interval, 0, 3*time.Second, live)
+	writeArrivals(t, s, interval, 3*time.Second, 9*time.Second, func(time.Duration) time.Duration { return 9 * time.Second })
+	require.Equal(t, uint64(1), s.Stats().Discontinuities, "only the stall is a break")
+
+	writeArrivals(t, s, interval, 9*time.Second+loss, 15*time.Second, live)
+	assert.Equal(t, uint64(2), s.Stats().Discontinuities)
+}
+
+// TestBurstsAreNotStalls: a source that collects audio and sends it in bursts
+// stamps every write of a burst on arrival, so within a burst the audio runs
+// ahead of its timestamps and between bursts it falls behind them. None of it is
+// missing, but audio lost later still has to be declared, and so does a step of
+// the clock.
+func TestBurstsAreNotStalls(t *testing.T) {
+	t.Parallel()
+
+	const interval = 20 * time.Millisecond
+	for _, tt := range []struct {
+		period time.Duration
+		late   time.Duration // how late every 20th burst is
+	}{
+		{500 * time.Millisecond, 600 * time.Millisecond},
+		{900 * time.Millisecond, 150 * time.Millisecond},
+		{1200 * time.Millisecond, 0},
+		{2 * time.Second, 0},
+	} {
+		t.Run(tt.period.String(), func(t *testing.T) {
+			t.Parallel()
+			s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+
+			var clock time.Duration
+			arrival := func(at time.Duration) time.Duration {
+				sent := at.Truncate(tt.period) + tt.period
+				if at/tt.period%20 == 19 {
+					sent += tt.late
+				}
+				return sent + clock
+			}
+
+			writeArrivals(t, s, interval, 0, 2*time.Minute, arrival)
+			assert.Zero(t, s.Stats().Discontinuities, "a burst is not missing any audio")
+
+			// The clock step comes after the first write of a burst, which is late.
+			step := (150 * time.Second).Truncate(tt.period) + interval
+			writeArrivals(t, s, interval, 126*time.Second, step, arrival)
+			assert.Equal(t, uint64(1), s.Stats().Discontinuities, "six lost seconds must be declared")
+
+			clock = -s.maxStallGap - time.Millisecond
+			writeArrivals(t, s, interval, step, step+20*time.Second, arrival)
+			assert.Equal(t, uint64(2), s.Stats().Discontinuities, "a clock that is set back must be declared")
+		})
+	}
+}
+
+// TestBackdatedWritesAreNotAClockStep: in a backlog the timestamps of a source go
+// back without any step of the clock if it subtracts the length of each write from
+// its arrival, or splits packets into writes that carry their own capture time.
+func TestBackdatedWritesAreNotAClockStep(t *testing.T) {
+	t.Parallel()
+
+	const arrival = testRate * 9 // six seconds after the audio before it
+	for name, tt := range map[string]struct {
+		packets []int // in samples
+		writes  int   // how many writes each packet is split into
+	}{
+		"a long write after a short one": {slices.Repeat([]int{testRate / 20, testRate * 3 / 2}, 4), 1},
+		"split packets":                  {slices.Repeat([]int{testRate / 5}, 15), 10},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+			writeSamples(t, s, testRate*3, testEpoch)
+
+			// The whole backlog arrives at once, each packet stamped as if its last
+			// sample had just been captured.
+			for _, packet := range tt.packets {
+				for i := range tt.writes {
+					writeSamples(t, s, packet/tt.writes, sampleTime(arrival-packet+i*packet/tt.writes))
+				}
+			}
+			assert.Equal(t, uint64(1), s.Stats().Discontinuities, "only the stall is a break")
+		})
+	}
+}
+
+// TestClockSetBackAfterAHiddenLossIsDeclared: a loss that the lead of a backlog
+// covers leaves the timestamps ahead of the audio. A step of the clock has to be
+// measured from where they are now, and from a later break as well.
+func TestClockSetBackAfterAHiddenLossIsDeclared(t *testing.T) {
+	t.Parallel()
+
+	for name, secondLoss := range map[string]time.Duration{
+		"while the loss is hidden": 0,
+		"after another loss":       700 * time.Millisecond,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+
+			const interval = 100 * time.Millisecond
+			writeArrivals(t, s, interval, 0, 3*time.Second, live)
+			writeArrivals(t, s, interval, 3*time.Second, 9*time.Second, func(time.Duration) time.Duration { return 9 * time.Second })
+			writeArrivals(t, s, interval, 10500*time.Millisecond, 12500*time.Millisecond, live)
+			require.Equal(t, uint64(1), s.Stats().Discontinuities, "the lead must cover a loss of 1.5 s")
+
+			resumed := 12500*time.Millisecond + secondLoss
+			writeArrivals(t, s, interval, resumed, resumed+2*time.Second, live)
+			before := s.Stats().Discontinuities
+			if secondLoss > 0 {
+				require.Equal(t, uint64(2), before, "the second loss is no longer covered")
+			}
+
+			writeArrivals(t, s, interval, resumed+2*time.Second, resumed+4*time.Second, func(at time.Duration) time.Duration {
+				return at - 1050*time.Millisecond
+			})
+			assert.Equal(t, before+1, s.Stats().Discontinuities)
+		})
+	}
+}
+
+// TestWrongTimestampAfterAHiccupIsAbsorbed: when the audio of a short hiccup
+// arrives in one long write, the end of that write is far ahead of the clock.
+// Measured from there, a small step back looks large.
+func TestWrongTimestampAfterAHiccupIsAbsorbed(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		hiccup, interval, early time.Duration
+	}{
+		"then a short write":      {900 * time.Millisecond, 20 * time.Millisecond, 500 * time.Millisecond},
+		"then another long write": {500 * time.Millisecond, 500 * time.Millisecond, 750 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+
+			const start = 3 * time.Second
+			resumed := start + tt.hiccup
+			writeArrivals(t, s, tt.interval, 0, start, live)
+			writeArrivals(t, s, tt.hiccup, start, resumed, func(time.Duration) time.Duration { return resumed })
+			writeArrivals(t, s, tt.interval, resumed, resumed+tt.interval, func(at time.Duration) time.Duration { return at - tt.early })
+			writeArrivals(t, s, tt.interval, resumed+tt.interval, 9*time.Second, live)
+			assert.Zero(t, s.Stats().Discontinuities)
+		})
+	}
+}
+
+// TestWrongTimestampDoesNotOutlastItself: a single timestamp that is off, or a
+// step of the system clock, must not leave the published times off for the audio
+// that follows it with good timestamps.
+func TestWrongTimestampDoesNotOutlastItself(t *testing.T) {
+	t.Parallel()
+
+	const (
+		samples = testRate / 10
+		event   = 100 // the write whose timestamp is off
+		writes  = 600
+	)
+	for _, tt := range []struct {
+		name   string
+		offset time.Duration
+		steps  bool // every later timestamp is off as well
+		breaks uint64
+	}{
+		{"one early timestamp", -900 * time.Millisecond, false, 0},
+		{"one late timestamp", 1050 * time.Millisecond, false, 2},
+		{"clock set back", -1200 * time.Millisecond, true, 1},
+		{"clock set forward", 1200 * time.Millisecond, true, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			s := newTestStreamWithWindow(t, &fakeCodecOptions{frameSizes: []int{aacFrame}}, testWideWindow)
 
-			feed := func(from, to time.Duration, arrival func(at time.Duration) time.Duration) {
-				samples := int(interval * testRate / time.Second)
-				for at := from; at < to; at += interval {
-					writeSamples(t, s, samples, testEpoch.Add(arrival(at)))
+			// stamp is the time the source gives a sample, wrong offset included.
+			stamp := func(sample int) time.Time {
+				write := sample / samples
+				if write == event || (tt.steps && write > event) {
+					return sampleTime(sample).Add(tt.offset)
 				}
+				return sampleTime(sample)
 			}
+			for i := range writes {
+				writeSamples(t, s, samples, stamp(i*samples))
+			}
+			assert.Equal(t, tt.breaks, s.Stats().Discontinuities)
 
-			feed(0, 10*time.Second, func(at time.Duration) time.Duration { return at })
-			// Six seconds without a write, then the backlog at five times real
-			// time, in uneven clumps.
-			feed(10*time.Second, 30*time.Second, func(at time.Duration) time.Duration {
-				caughtUp := 16*time.Second + (at-10*time.Second)/5
-				return max(at, caughtUp.Truncate(100*time.Millisecond))
-			})
-			assert.Equal(t, uint64(1), s.Stats().Discontinuities, "the backlog is not missing any audio")
-
-			feed(33*time.Second, 40*time.Second, func(at time.Duration) time.Duration { return at })
-			assert.Equal(t, uint64(2), s.Stats().Discontinuities, "three lost seconds after a backlog must be declared")
+			sample := 0
+			for _, seg := range s.segments.retained() {
+				// The segment that holds the event may carry the wrong time, and an
+				// access unit that spans a break belongs to the segment after it.
+				if sample > (event+1)*samples || sample+seg.Samples < event*samples {
+					assert.WithinDuration(t, stamp(sample), seg.PDT, aacFrame*time.Second/testRate, "segment %d", seg.Seq)
+				}
+				sample += seg.Samples
+			}
 		})
 	}
 }

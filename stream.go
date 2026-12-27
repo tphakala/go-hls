@@ -58,9 +58,10 @@ const (
 	// never happened.
 	defaultStallGapFraction = 2
 
-	// maxDriftDivisor sets how fast the timeline follows audio that falls behind
-	// its timestamps, and how fast the published times follow any correction: by
-	// at most one thousandth of the audio it applies to (1000 ppm).
+	// maxDriftDivisor sets how fast the timeline follows audio that runs behind
+	// or ahead of its timestamps, and how fast the published times follow any
+	// correction: by at most one thousandth of the audio it applies to (1000 ppm).
+	// Only a lead of more than MaxStallGap is cut down to that at once.
 	//
 	// Without a correction the projection only ever advances by sample count, so
 	// any difference between the source's sample clock and wall clock accumulates
@@ -112,8 +113,14 @@ type Config struct {
 	// keeps in memory. Zero selects DefaultWindowSize.
 	WindowSize int
 
-	// MaxStallGap is the timestamp divergence that triggers a discontinuity.
-	// Zero selects half the effective SegmentDuration.
+	// MaxStallGap is how far the audio may fall behind its timestamps before the
+	// stream declares a discontinuity. It also limits how far the timestamps may
+	// go back; see Write. Zero selects half the effective SegmentDuration.
+	//
+	// It should be no shorter than the interval between bursts if the source
+	// sends audio in bursts, and no shorter than a packet if the source splits
+	// packets into writes that each carry their own capture time. Otherwise audio
+	// that is not missing anything can declare discontinuities.
 	MaxStallGap time.Duration
 }
 
@@ -137,10 +144,11 @@ type Stats struct {
 	LastSegmentPDT time.Time
 
 	// DriftCorrection is the total adjustment made to the projected sample clock
-	// to follow the timestamps. It rises when audio falls behind them, by at most
-	// a thousandth of the audio written, and drops when audio arrives early. A
-	// slow source clock and a small loss now and then look the same here; a
-	// source that loses more also shows up in Discontinuities.
+	// to follow the timestamps. It rises when audio falls behind them and drops
+	// when audio arrives early, by at most a thousandth of the audio written. Only
+	// a lead of more than MaxStallGap is cut down to that at once. A slow source
+	// clock and a small loss now and then look the same here; a source that loses
+	// more also shows up in Discontinuities.
 	DriftCorrection time.Duration
 
 	// Failed reports that an encode error has latched the stream unusable.
@@ -263,6 +271,13 @@ type Stream struct {
 	// expected to carry. Comparing it against the timestamp that actually
 	// arrives is how a source stall is detected.
 	nextSampleTime time.Time
+
+	// lastTimestamp is the timestamp of the previous write, and followedTime is
+	// nextSampleTime as it would be if early audio were followed at once, so
+	// without the lead of earlier writes. They tell a clock that was set back
+	// from audio that arrives early.
+	lastTimestamp time.Time
+	followedTime  time.Time
 
 	// discontinuities counts the timeline breaks so far, and pendingBreak
 	// records that the next segment cut begins a new timeline.
@@ -475,13 +490,23 @@ func (s *Stream) audioErr(err error) error {
 // audio written, so a source that steadily loses more than that reaches
 // MaxStallGap and declares a discontinuity too.
 //
-// Audio that arrives early, like the backlog after a network stall, is followed
-// at once, but the published times catch up with it only by a thousandth of
-// each segment. A write that is early by more than MaxStallGap breaks the
-// timeline like a late one.
+// Audio that arrives early, like a burst or the backlog after a network stall,
+// is missing nothing and declares no discontinuity, as long as MaxStallGap fits
+// the source; see Config.MaxStallGap. The next write cuts its lead over the
+// timestamps to MaxStallGap, and the rest fades at the same rate. Until it has, a
+// loss is declared only when it exceeds the lead by more than MaxStallGap. That
+// can hide up to twice MaxStallGap, and as much more as the last write is long if
+// the source stamps on arrival.
 //
-// Only the wall clock reading of ts is used, so a step of the system clock looks
-// like audio that arrives late or early.
+// When the audio of a declared stall arrives after all, the published times are
+// ahead by the length of that audio, and recover by at most a thousandth of each
+// segment.
+//
+// Only the wall clock reading of ts is used, so setting the system clock forward
+// looks like a stall. Setting it back by more than MaxStallGap declares a
+// discontinuity too, if ts then goes back by more than the write is long. A step
+// that is smaller, or that the time since the previous write hides in part, can
+// go undeclared.
 //
 // An encode failure latches the stream: the timeline cannot be reconciled with
 // audio that was consumed but never encoded, so every later Write is refused
@@ -506,15 +531,20 @@ func (s *Stream) Write(pcm []byte, ts time.Time) error {
 
 	samples := len(pcm) / s.frameBytes
 
+	length := s.inClock.advance(samples)
+
 	// Round(0) drops the monotonic reading time.Now attaches. Sub prefers that
 	// reading when both times carry one, which would hide a wall clock step.
-	if err := s.syncTimeline(ts.Round(0), s.driftClock.advance(samples)); err != nil {
+	ts = ts.Round(0)
+	if err := s.syncTimeline(ts, length, s.driftClock.advance(samples)); err != nil {
 		return err
 	}
 
 	// Project where the following frame should start before encoding, so the
 	// projection is unaffected by how the encoder buffers this input.
-	s.nextSampleTime = s.nextSampleTime.Add(s.inClock.advance(samples))
+	s.nextSampleTime = s.nextSampleTime.Add(length)
+	s.followedTime = s.followedTime.Add(length)
+	s.lastTimestamp = ts
 
 	if err := s.enc.EncodeInterleaved(pcm, s.emit); err != nil {
 		s.failed.Store(true)
@@ -525,32 +555,57 @@ func (s *Stream) Write(pcm []byte, ts time.Time) error {
 
 // syncTimeline anchors the stream on its first write and, on later writes,
 // decides whether the incoming timestamp represents ordinary drift or a real
-// break in the source. driftLimit is how much of a delay counts as drift.
-func (s *Stream) syncTimeline(ts time.Time, driftLimit time.Duration) error {
+// break in the source. length is how long the write is, and driftLimit is how
+// much of the difference counts as drift.
+func (s *Stream) syncTimeline(ts time.Time, length, driftLimit time.Duration) error {
 	if !s.started {
 		s.started = true
 		s.segPDT = ts
 		s.nextSampleTime = ts
+		s.followedTime = ts
 		return nil
 	}
 
-	// Compare against both bounds rather than taking an absolute value: a
-	// clock that jumps far enough backwards makes Sub saturate at the minimum
-	// Duration, and negating that yields the minimum again, which would read
-	// as no gap at all and let the largest possible jump through unnoticed.
+	// Negate the limits below, never a difference: a clock that jumps far enough
+	// backwards makes Sub saturate at the minimum Duration, and negating that
+	// yields the minimum again, which would let the largest possible jump through
+	// unnoticed.
 	gap := ts.Sub(s.nextSampleTime)
-	if gap >= -s.maxStallGap && gap <= s.maxStallGap {
-		// Within tolerance: pull the projection toward the observed time so a
-		// steady clock difference cannot accumulate into a false stall.
+
+	// Early audio is a break only if the clock was set back, which shows in
+	// timestamps that go back. They also do when a source subtracts the length
+	// of each write from its arrival, by less than that length, and when it splits
+	// packets that arrive together into shorter writes, by less than a packet. So
+	// the timestamps or the audio must be off by more than MaxStallGap as well.
+	// gap is no help for that: after a burst nextSampleTime leads the timestamps,
+	// and any small step back would look large.
+	back := ts.Sub(s.lastTimestamp)
+	followedGap := ts.Sub(s.followedTime)
+	setBack := back < -length && min(back, followedGap) < -s.maxStallGap
+
+	if gap <= s.maxStallGap && !setBack {
+		// No break: pull the projection toward the observed time so a steady
+		// clock difference cannot accumulate into a false stall.
 		//
-		// Only late audio can be lost audio, so only that correction is limited.
-		// Early audio is a backlog after a network stall, or a burst. Followed
-		// less than fully, the rest of it would reach the threshold and break
-		// the timeline again.
-		correction := min(gap, driftLimit)
+		// The limit applies to early audio too. Following a burst at once would
+		// leave the projection at its end, and the next burst would look late by
+		// its whole length.
+		correction := min(max(gap, -driftLimit), driftLimit)
+		if gap < -s.maxStallGap {
+			// A burst or a backlog. Audio lost after it shows only once it
+			// outweighs this lead, so the lead must not grow with the backlog.
+			correction = min(correction, gap+s.maxStallGap)
+		}
 		s.nextSampleTime = s.nextSampleTime.Add(correction)
 		s.pendingDrift += correction
 		s.driftCorrection.Add(int64(correction))
+
+		// Late audio counts as drift here as well. Only a stall, which the lead of
+		// a burst may cover, is followed at once.
+		if followedGap <= s.maxStallGap {
+			followedGap = min(followedGap, driftLimit)
+		}
+		s.followedTime = s.followedTime.Add(followedGap)
 		return nil
 	}
 
@@ -574,6 +629,7 @@ func (s *Stream) syncTimeline(ts time.Time, driftLimit time.Duration) error {
 	s.pendingBreak = s.nextSeq > 0
 	s.segPDT = ts
 	s.nextSampleTime = ts
+	s.followedTime = ts
 	s.pendingDrift = 0
 	return nil
 }
