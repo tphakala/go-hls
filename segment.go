@@ -48,9 +48,10 @@ type Segment struct {
 	PDT time.Time
 
 	// Discontinuity marks a break in the timeline immediately before this
-	// segment: the audio and its timestamps moved more than Config.MaxStallGap
-	// apart, as after a stall, lost audio or a step of the system clock. The
-	// playlist emits EXT-X-DISCONTINUITY ahead of it.
+	// segment: the audio fell more than Config.MaxStallGap behind its timestamps,
+	// as after a stall, lost audio or a clock that was set forward, or the
+	// timestamps went back, as after a clock that was set back. The playlist
+	// emits EXT-X-DISCONTINUITY ahead of it.
 	Discontinuity bool
 
 	// DiscontinuitySeq is this segment's own discontinuity sequence number,

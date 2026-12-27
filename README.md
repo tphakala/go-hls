@@ -119,13 +119,17 @@ cut before they would exceed it, never after.
 **Wall-clock honesty.** Each `Write` carries the capture time of its first
 sample. Small divergence between the source's sample clock and wall clock is
 absorbed gradually, at up to 0.1% (a commodity 100 ppm crystal would otherwise
-look like a stall within hours), and the published times follow it. When a gap,
-steady loss or a step of the system clock puts audio and wall clock more than
-`MaxStallGap` apart, the stream closes out the segment, declares
-`EXT-X-DISCONTINUITY` with a stable `EXT-X-DISCONTINUITY-SEQUENCE`, and
-re-anchors `EXT-X-PROGRAM-DATE-TIME` to the time that actually arrived. A
-monitoring system replaying the stream sees the gap instead of a silently
-shifted timeline.
+look like a stall within hours), and the published times follow it. When a gap
+or steady loss leaves the audio more than `MaxStallGap` behind wall clock, or
+the system clock is stepped by more than that, the stream closes out the
+segment, declares `EXT-X-DISCONTINUITY` with a stable
+`EXT-X-DISCONTINUITY-SEQUENCE`, and re-anchors `EXT-X-PROGRAM-DATE-TIME` to the
+time that actually arrived. A monitoring system replaying the stream sees the
+gap instead of a silently shifted timeline. Audio that arrives in bursts, or as
+a backlog after a stall, is not a gap, as long as `MaxStallGap` covers the
+interval between bursts and is longer than any packet. Audio that is ahead of
+the clock can hide a loss, and long writes, bursts or late audio can hide a step
+of the clock; the documentation of `Stream.Write` has the limits.
 
 **Failures latch.** If the encoder or container ever rejects audio, the
 timeline can no longer be reconciled with what was consumed, so the stream
