@@ -1642,7 +1642,7 @@ func TestCutFailureDuringNormalWriteIsReported(t *testing.T) {
 	err := s.Write(silence(testRate*3, testChannels), testEpoch)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errFakeSegment)
-	assert.True(t, len(s.segments.listed) == 0 || s.Stats().Failed)
+	assert.True(t, s.Stats().Failed)
 }
 
 // TestNewRejectsSegmentTargetBelowOneAccessUnit covers the configurations that
