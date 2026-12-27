@@ -895,6 +895,7 @@ func TestCloseReportsFlushAndEncoderErrors(t *testing.T) {
 		s.appendSegment = func([]byte) ([]byte, error) { return nil, errFakeSegment }
 		require.ErrorIs(t, s.Close(), errFakeSegment)
 		assert.Equal(t, 1, enc.closes, "the encoder must be released once")
+		assert.Contains(t, s.Playlist(), "#EXT-X-ENDLIST", "clients must stop polling")
 	})
 
 	t.Run("close error", func(t *testing.T) {
