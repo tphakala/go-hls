@@ -10,9 +10,15 @@
 // It deliberately does nothing else: no auth, no CORS, no logging, no range
 // requests, no compression. Wrap it in middleware for any of those; every
 // policy decision belongs to the application.
+//
+// Browsers and proxies may cache the init segment and the media segments, but
+// have to check with the handler before each reuse. Every stream numbers its
+// segments from zero, so the next stream at the same path serves other audio
+// under the same names. The handler's ETag tells them apart.
 package hlshttp
 
 import (
+	"crypto/rand"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,29 +35,39 @@ const (
 	initContentType     = "video/mp4"
 	segmentContentType  = "video/iso.segment"
 
-	// immutableCache is sent with the init segment and the media segments,
-	// neither of which ever changes for a given URL: the init segment is
-	// fixed for the life of the stream and a sequence number is never reused.
-	immutableCache = "public, max-age=31536000, immutable"
+	// revalidate lets a cache store a response but not reuse it without asking.
+	// No max-age is short enough instead, since a restart takes seconds.
+	revalidate = "no-cache"
 
-	// playlistCache keeps caches out of the way of a resource that changes on
-	// every segment cut.
-	playlistCache = "no-store"
+	// noStore is for everything else: the playlist, which changes on every
+	// segment cut, and a 404, which caches may otherwise keep after the segment
+	// has been cut.
+	noStore = "no-store"
 )
 
 type handler struct {
 	s *hls.Stream
+
+	// etag is the entity tag of the init segment and of every media segment.
+	// One value is enough, because a tag is only compared with others from the
+	// same URL, and there it has to tell one stream from the next. It is random
+	// because a counter would repeat after a restart.
+	etag string
 }
 
 // NewHandler returns a handler serving s's playlist, init segment and media
 // segments. It is safe for any number of concurrent requests: the Stream read
 // side is lock free, so requests never contend with each other or with the
 // goroutine writing audio.
+//
+// Build one handler per stream and keep it. Each has an ETag of its own, so
+// what a client cached from one handler is sent again by another.
 func NewHandler(s *hls.Stream) http.Handler {
-	return handler{s: s}
+	return handler{s: s, etag: `"` + rand.Text() + `"`}
 }
 
 func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", noStore) // replyCacheable overrides it
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -60,9 +76,9 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/")
 	switch name {
 	case PlaylistName:
-		reply(w, r, []byte(h.s.Playlist()), playlistContentType, playlistCache)
+		reply(w, r, []byte(h.s.Playlist()), playlistContentType)
 	case hls.InitSegmentName:
-		reply(w, r, h.s.InitSegment(), initContentType, immutableCache)
+		h.replyCacheable(w, r, h.s.InitSegment(), initContentType)
 	default:
 		// ParseSegmentName accepts only the canonical spelling, so this is
 		// the whole of path validation: anything else, including traversal
@@ -79,14 +95,37 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		reply(w, r, seg.Data, segmentContentType, immutableCache)
+		h.replyCacheable(w, r, seg.Data, segmentContentType)
 	}
 }
 
+// replyCacheable writes a resource that stays the same for the life of the
+// stream, or a 304 if the client already has it.
+func (h handler) replyCacheable(w http.ResponseWriter, r *http.Request, body []byte, contentType string) {
+	w.Header().Set("Cache-Control", revalidate)
+	w.Header().Set("ETag", h.etag)
+	if h.cachedBy(r) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	reply(w, r, body, contentType)
+}
+
+// cachedBy reports whether the If-None-Match of r names the handler's ETag.
+//
+// h.etag includes its quotes, and a tag cannot contain one, so finding it
+// anywhere in the header is a match of a whole tag. That covers lists, and the
+// W/ that a proxy puts before the tag when it compresses a response.
+//
+// http.ServeContent would evaluate the header too, but it also serves ranges.
+func (h handler) cachedBy(r *http.Request) bool {
+	tags := strings.Join(r.Header.Values("If-None-Match"), ",")
+	return tags == "*" || strings.Contains(tags, h.etag)
+}
+
 // reply writes one complete in-memory resource.
-func reply(w http.ResponseWriter, r *http.Request, body []byte, contentType, cacheControl string) {
+func reply(w http.ResponseWriter, r *http.Request, body []byte, contentType string) {
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	if r.Method == http.MethodHead {
 		return
