@@ -93,6 +93,10 @@ type fakeEncoder struct {
 	// would make it return.
 	panics bool
 
+	// ignoresEmit makes the encoder carry on after an error from emit and
+	// report success.
+	ignoresEmit bool
+
 	// stamp is the byte written into every sample of the next access unit,
 	// recorded per unit so a test can check the muxer preserved each one
 	// rather than aliasing the reused scratch buffer.
@@ -124,7 +128,10 @@ func (f *fakeEncoder) emitOne(samples int, emit EmitFunc) error {
 	}
 	f.stamps = append(f.stamps, stamp)
 	f.emitted++
-	return emit(f.scratch, samples)
+	if err := emit(f.scratch, samples); err != nil && !f.ignoresEmit {
+		return err
+	}
+	return nil
 }
 
 // fail returns err, or panics with it if the encoder is configured to.
@@ -213,9 +220,12 @@ type fakeCodecOptions struct {
 	flushErr error
 	closeErr error
 
-	// panics makes the encoder panic where failAfter or flushErr would make it
-	// return an error.
+	// panics makes the codec panic where failAfter, flushErr or writerErr would
+	// make it return an error.
 	panics bool
+
+	// ignoresEmit makes the encoder ignore the errors of emit.
+	ignoresEmit bool
 
 	// encoderErr makes construction of the encoder fail; writerErr makes the
 	// container configuration fail after the encoder already exists.
@@ -272,6 +282,7 @@ func newFakeCodec(opts *fakeCodecOptions) Codec {
 				flushErr:    opts.flushErr,
 				closeErr:    opts.closeErr,
 				panics:      opts.panics,
+				ignoresEmit: opts.ignoresEmit,
 			}
 			if opts.captured != nil {
 				*opts.captured = enc
@@ -280,6 +291,9 @@ func newFakeCodec(opts *fakeCodecOptions) Codec {
 		},
 		WriterConfig: func(cfg EncoderConfig, enc FrameEncoder) (m4a.WriterConfig, error) {
 			if opts.writerErr != nil {
+				if opts.panics {
+					panic(opts.writerErr)
+				}
 				return m4a.WriterConfig{}, opts.writerErr
 			}
 			streamInfo := enc.DecoderConfig()

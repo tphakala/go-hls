@@ -86,6 +86,21 @@ func TestNewClosesEncoderWhenContainerInitFails(t *testing.T) {
 	assert.True(t, enc.closed, "New must Close the encoder it built when a later step fails")
 }
 
+// TestNewClosesEncoderWhenTheCodecPanics: the caller gets no Stream, so nobody
+// else can close the encoder.
+func TestNewClosesEncoderWhenTheCodecPanics(t *testing.T) {
+	t.Parallel()
+	var enc *fakeEncoder
+	cfg := Config{
+		Codec:      newFakeCodec(&fakeCodecOptions{writerErr: errFakeEncoder, panics: true, captured: &enc}),
+		SampleRate: 48000,
+		Channels:   1,
+	}
+	require.PanicsWithValue(t, errFakeEncoder, func() { _, _ = New(&cfg) })
+	require.NotNil(t, enc, "the encoder should have been built before the panic")
+	assert.True(t, enc.closed, "the encoder must be released")
+}
+
 // TestNewReportsBothErrorsWhenEncoderCloseAlsoFails covers the doubly-unhappy
 // path: a later step fails, and closing the encoder to clean up fails too. Both
 // causes must appear in the returned error rather than one masking the other.
@@ -99,6 +114,54 @@ func TestNewReportsBothErrorsWhenEncoderCloseAlsoFails(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, errFakeEncoder, "the original failure must be reported")
 	require.ErrorIs(t, err, errFakeClose, "the cleanup failure must also be reported")
+}
+
+// TestErrorFromEmitIsNotLost: an encoder that ignores the error from emit must not
+// turn lost audio into a successful Write or Close.
+func TestErrorFromEmitIsNotLost(t *testing.T) {
+	t.Parallel()
+
+	// failNextCut makes one segment cut fail and the later ones succeed.
+	failNextCut := func(s *Stream) {
+		cut := s.appendSegment
+		s.appendSegment = func([]byte) ([]byte, error) {
+			s.appendSegment = cut
+			return nil, errFakeSegment
+		}
+	}
+
+	t.Run("in Write", func(t *testing.T) {
+		t.Parallel()
+		var enc *fakeEncoder
+		s := newTestStream(t, &fakeCodecOptions{ignoresEmit: true, captured: &enc})
+		failNextCut(s)
+
+		// Long enough for several segments after the cut that fails.
+		err := s.Write(silence(10*testRate, testChannels), testEpoch)
+		require.ErrorIs(t, err, ErrFailed)
+		require.ErrorIs(t, err, errFakeSegment)
+		assert.True(t, s.Stats().Failed)
+		assert.Zero(t, s.Stats().Segments, "nothing after the lost audio may be published")
+
+		require.ErrorIs(t, s.Write(silence(testRate, testChannels), sampleTime(10*testRate)), ErrFailed)
+		require.NoError(t, s.Close())
+		assert.True(t, enc.closed, "the encoder must be released")
+	})
+
+	t.Run("in Close", func(t *testing.T) {
+		t.Parallel()
+		// The tail does not fit the segment that has been accumulated, so that
+		// flushing it cuts one.
+		const full = testRate * 2 / aacFrame * aacFrame
+		s := newTestStream(t, &fakeCodecOptions{ignoresEmit: true, tailSamples: aacFrame})
+		writeSamples(t, s, full, testEpoch)
+		require.Equal(t, full, s.pendingSamples)
+		failNextCut(s)
+
+		require.ErrorIs(t, s.Close(), errFakeSegment)
+		assert.Zero(t, s.Stats().Segments)
+		assert.Contains(t, s.Playlist(), "#EXT-X-ENDLIST")
+	})
 }
 
 // TestPanicInWriteLatchesTheStream: a panic leaves the timeline ahead of the

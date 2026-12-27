@@ -9,6 +9,9 @@ package hls
 // FragmentWriter copies on WriteFrameDuration, so the muxer in this package
 // can pass the borrowed slice straight through.
 //
+// An encoder should stop at an error and return it. The stream takes no more access
+// units after one, and fails the Write or Close even if the encoder reports success.
+//
 // EmitFunc runs with the stream's lock already held, so it must not call back
 // into any Stream method. Go mutexes are not reentrant and doing so would
 // deadlock the audio goroutine.
@@ -46,8 +49,8 @@ type FrameEncoder interface {
 	// nothing to release and can return nil, but the method keeps a pooled or
 	// cgo-backed implementation from having to retrofit the interface.
 	//
-	// It is called exactly once, also after EncodeInterleaved or Flush has failed
-	// or panicked, so it must not rely on the encoder being in a consistent state.
+	// It is called exactly once, also after another method has failed or panicked,
+	// so it must not rely on the encoder being in a consistent state.
 	Close() error
 }
 
