@@ -351,17 +351,17 @@ func New(cfg *Config) (*Stream, error) {
 
 	writerCfg, err := cfg.Codec.WriterConfig(encCfg, enc)
 	if err != nil {
-		return nil, closeEncoder(enc, err, cfg.Codec.Name)
+		return nil, closeEncoderAndWrap(enc, err, cfg.Codec.Name)
 	}
 
 	initSeg, err := m4a.InitSegment(writerCfg)
 	if err != nil {
-		return nil, closeEncoder(enc, err, cfg.Codec.Name)
+		return nil, closeEncoderAndWrap(enc, err, cfg.Codec.Name)
 	}
 
 	frag, err := m4a.NewFragmentWriter(writerCfg)
 	if err != nil {
-		return nil, closeEncoder(enc, err, cfg.Codec.Name)
+		return nil, closeEncoderAndWrap(enc, err, cfg.Codec.Name)
 	}
 
 	segmentDuration := cfg.SegmentDuration
@@ -386,11 +386,11 @@ func New(cfg *Config) (*Stream, error) {
 	// caller can act on.
 	switch {
 	case targetSamples < 1:
-		return nil, closeEncoder(enc, fmt.Errorf(
+		return nil, closeEncoderAndWrap(enc, fmt.Errorf(
 			"hls: %s at %d Hz is less than one sample per segment",
 			segmentDuration, cfg.SampleRate), cfg.Codec.Name)
 	case cfg.Codec.MaxFrameSamples > 0 && targetSamples < cfg.Codec.MaxFrameSamples:
-		return nil, closeEncoder(enc, fmt.Errorf(
+		return nil, closeEncoderAndWrap(enc, fmt.Errorf(
 			"hls: %s at %d Hz gives a %d-sample segment, smaller than codec %q's %d-sample access unit",
 			segmentDuration, cfg.SampleRate, targetSamples, cfg.Codec.Name, cfg.Codec.MaxFrameSamples),
 			cfg.Codec.Name)
@@ -438,10 +438,10 @@ func ceilSeconds(d time.Duration) int {
 	return secs
 }
 
-// closeEncoder releases the encoder and wraps the error that ended its use, if
+// closeEncoderAndWrap releases the encoder and wraps the error that ended its use, if
 // any, together with the one from closing it. New needs it for every failure after
 // the encoder is built, which would otherwise leak whatever the encoder holds.
-func closeEncoder(enc FrameEncoder, err error, codecName string) error {
+func closeEncoderAndWrap(enc FrameEncoder, err error, codecName string) error {
 	closeErr := enc.Close()
 	switch {
 	case err == nil && closeErr == nil:
@@ -819,7 +819,7 @@ func (s *Stream) Close() (err error) {
 
 	// Deferred for the same reason: an encoder that panics in Flush must still be
 	// released.
-	defer func() { err = closeEncoder(s.enc, err, s.codecName) }()
+	defer func() { err = closeEncoderAndWrap(s.enc, err, s.codecName) }()
 
 	// A stream that never got audio has nothing to flush. Its encoder may still
 	// emit priming, which would become a segment with no capture time. A failed
