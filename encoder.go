@@ -46,8 +46,8 @@ type FrameEncoder interface {
 	// nothing to release and can return nil, but the method keeps a pooled or
 	// cgo-backed implementation from having to retrofit the interface.
 	//
-	// It is called exactly once, also after another method has failed or panicked,
-	// so it must not rely on the encoder being in a consistent state.
+	// It is called exactly once, also after EncodeInterleaved or Flush has failed
+	// or panicked, so it must not rely on the encoder being in a consistent state.
 	Close() error
 }
 
