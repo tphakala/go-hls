@@ -24,7 +24,7 @@ const (
 
 	// testWideWindow is a playlist window nothing scrolls out of, for tests that
 	// assert over every segment a run produced.
-	testWideWindow = 1000
+	testWideWindow = MaxWindowSize
 )
 
 // testEpoch is a fixed wall-clock origin so PDT assertions are exact.
@@ -37,7 +37,7 @@ func newTestStream(t *testing.T, opts *fakeCodecOptions) *Stream {
 	return newTestStreamWithWindow(t, opts, 0)
 }
 
-// newTestStreamWithWindow builds a stream whose playlist window holds
+// newTestStreamWithWindow builds a stream whose playlist lists at least
 // windowSize segments; zero selects DefaultWindowSize.
 //
 // It exists so that a test needing a window nothing scrolls out of configures
@@ -97,6 +97,7 @@ func TestNewValidatesConfig(t *testing.T) {
 		{"segment duration below the floor", func(c *Config) { c.SegmentDuration = time.Millisecond }, "below the minimum"},
 		{"segment duration above the ceiling", func(c *Config) { c.SegmentDuration = time.Hour }, "exceeds the maximum"},
 		{"negative window", func(c *Config) { c.WindowSize = -1 }, "window size must not be negative"},
+		{"window above the ceiling", func(c *Config) { c.WindowSize = MaxWindowSize + 1 }, "window size 1001 exceeds the maximum"},
 		{"negative stall gap", func(c *Config) { c.MaxStallGap = -time.Second }, "max stall gap must not be negative"},
 	}
 
@@ -139,7 +140,7 @@ func TestSegmentsCutOnAccessUnitBoundaries(t *testing.T) {
 	const total = testRate * 6
 	writeSamples(t, s, total, testEpoch)
 
-	segs := s.segments.retained()
+	segs := s.segments.listed
 	require.NotEmpty(t, segs)
 
 	target := s.targetSamples
@@ -172,7 +173,7 @@ func TestDurationsAccumulateWithoutDrift(t *testing.T) {
 
 	var sumSamples int
 	var sumDuration time.Duration
-	for _, seg := range s.segments.retained() {
+	for _, seg := range s.segments.listed {
 		sumSamples += seg.Samples
 		sumDuration += seg.Duration
 	}
@@ -191,7 +192,7 @@ func TestProgramDateTimeTracksTheSampleTimeline(t *testing.T) {
 
 	writeSamples(t, s, testRate*10, testEpoch)
 
-	segs := s.segments.retained()
+	segs := s.segments.listed
 	require.Greater(t, len(segs), 1)
 
 	assert.Equal(t, testEpoch, segs[0].PDT, "the first segment starts at the epoch")
@@ -219,7 +220,7 @@ func TestSourceStallDeclaresDiscontinuityAndReanchorsPDT(t *testing.T) {
 	resume := sampleTime(before).Add(5 * time.Second)
 	writeSamples(t, s, testRate*4, resume)
 
-	segs := s.segments.retained()
+	segs := s.segments.listed
 	var breakIdx = -1
 	for i := range segs {
 		if segs[i].Discontinuity {
@@ -236,7 +237,7 @@ func TestSourceStallDeclaresDiscontinuityAndReanchorsPDT(t *testing.T) {
 	// the predecessor's discontinuity sequence number plus one. Numbering it
 	// with the predecessor's value would make the number a client computes for
 	// this segment change once the earlier ones scroll out of the window.
-	require.Positive(t, breakIdx, "the break must not be the first retained segment for this check")
+	require.Positive(t, breakIdx, "the break must not be the first listed segment for this check")
 	assert.Equal(t, uint64(0), segs[breakIdx-1].DiscontinuitySeq,
 		"segments before the break carry zero")
 	assert.Equal(t, uint64(1), segs[breakIdx].DiscontinuitySeq,
@@ -263,11 +264,11 @@ func TestJitterBelowThresholdIsAbsorbed(t *testing.T) {
 		writeSamples(t, s, chunk, at)
 	}
 
-	for _, seg := range s.segments.retained() {
+	for _, seg := range s.segments.listed {
 		assert.False(t, seg.Discontinuity,
 			"ordinary jitter must not break the timeline (segment %d)", seg.Seq)
 	}
-	assert.NotContains(t, s.Playlist(), "#EXT-X-DISCONTINUITY")
+	assert.NotContains(t, s.Playlist(), "#EXT-X-DISCONTINUITY\n")
 }
 
 func TestSegmentWindowEvictsOldestAndAdvancesMediaSequence(t *testing.T) {
@@ -275,22 +276,25 @@ func TestSegmentWindowEvictsOldestAndAdvancesMediaSequence(t *testing.T) {
 
 	s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
 
-	// Twenty seconds at two seconds per segment produces far more than the
-	// default six-segment window.
-	writeSamples(t, s, testRate*20, testEpoch)
+	// Far more than the 28 seconds a default stream keeps.
+	writeSamples(t, s, testRate*60, testEpoch)
 
-	segs := s.segments.retained()
+	segs := s.segments.listed
 	require.Len(t, segs, DefaultWindowSize)
 
 	oldest := segs[0].Seq
-	assert.Positive(t, oldest, "early segments must have been evicted")
+	assert.Positive(t, oldest, "early segments must have left the playlist")
 	assert.Equal(t, oldest, s.segments.mediaSequence())
 
-	_, ok := s.Segment(oldest - 1)
-	assert.False(t, ok, "an evicted segment must not be servable")
+	_, ok := s.Segment(oldest)
+	assert.True(t, ok, "the oldest listed segment must be servable")
 
-	_, ok = s.Segment(oldest)
-	assert.True(t, ok, "the oldest retained segment must be servable")
+	_, ok = s.Segment(oldest - 1)
+	assert.True(t, ok, "a segment must stay servable for a while after it leaves the playlist")
+
+	_, ok = s.Segment(0)
+	assert.False(t, ok, "a segment that left long ago must be gone")
+	assert.Len(t, s.view.Load().served, 15, "this is what decides how much memory a default stream takes")
 
 	assert.Contains(t, s.Playlist(), "#EXT-X-MEDIA-SEQUENCE:"+strconv.FormatUint(oldest, 10))
 }
@@ -303,7 +307,7 @@ func TestPartialAccessUnitIsBufferedNotEmitted(t *testing.T) {
 	// Less than one access unit of audio.
 	writeSamples(t, s, aacFrame-1, testEpoch)
 
-	assert.Empty(t, s.segments.retained(), "a partial access unit must not produce a segment")
+	assert.Empty(t, s.segments.listed, "a partial access unit must not produce a segment")
 	assert.False(t, s.Ready(1))
 	assert.Zero(t, s.pendingSamples)
 }
@@ -341,11 +345,11 @@ func TestCloseFlushesTailAndEndsPlaylist(t *testing.T) {
 
 	// Half a segment's worth, so nothing has been cut yet.
 	writeSamples(t, s, testRate, testEpoch)
-	require.Empty(t, s.segments.retained())
+	require.Empty(t, s.segments.listed)
 
 	require.NoError(t, s.Close())
 
-	assert.NotEmpty(t, s.segments.retained(), "Close must publish the buffered audio as a final segment")
+	assert.NotEmpty(t, s.segments.listed, "Close must publish the buffered audio as a final segment")
 	require.NotNil(t, enc)
 	assert.True(t, enc.closed, "Close must release the encoder")
 
@@ -388,7 +392,7 @@ func TestCodecNeutrality(t *testing.T) {
 
 	writeSamples(t, s, testRate*10, testEpoch)
 
-	segs := s.segments.retained()
+	segs := s.segments.listed
 	require.NotEmpty(t, segs)
 
 	const largestFrame = 4096
@@ -442,7 +446,7 @@ func TestAccessUnitsAreCopiedNotAliased(t *testing.T) {
 
 	writeSamples(t, s, testRate*2+aacFrame, testEpoch)
 
-	segs := s.segments.retained()
+	segs := s.segments.listed
 	require.NotEmpty(t, segs)
 	require.NotNil(t, enc)
 
@@ -474,15 +478,20 @@ func TestAccessUnitsAreCopiedNotAliased(t *testing.T) {
 // done rather than for a fixed count. Established by reverting push to its old
 // in-place shift: with a fixed count the readers retired long before the writer,
 // left the interesting cuts unobserved, and the revert survived twenty runs;
-// with the unbounded loop it is caught. The small window is not required for
-// detection, and is kept only because it makes every cut after the second evict,
-// which is the sole branch in which the in-place shift wrote into a published
-// array at all.
+// with the unbounded loop it is caught. The segments are the shortest possible
+// because a shift writes into a published array only once a cut drops a segment,
+// which the run has to reach early enough to leave many such cuts.
 func TestConcurrentWriteAndServe(t *testing.T) {
 	t.Parallel()
 
-	// A window that evicts on every cut after the second.
-	s := newTestStreamWithWindow(t, &fakeCodecOptions{frameSizes: []int{aacFrame}}, 2)
+	s, err := New(&Config{
+		Codec:           newFakeCodec(&fakeCodecOptions{frameSizes: []int{aacFrame}}),
+		SampleRate:      testRate,
+		Channels:        testChannels,
+		SegmentDuration: MinSegmentDuration,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
 
 	var wg sync.WaitGroup
 	const chunks = 200
@@ -527,6 +536,9 @@ func TestConcurrentWriteAndServe(t *testing.T) {
 	}
 
 	wg.Wait()
+
+	_, ok := s.Segment(0)
+	assert.False(t, ok, "the run must have dropped segments, or nothing could have been shifted")
 }
 
 // TestPlaylistSnapshotNeverGoesStale pins the discipline the lock-free read side
@@ -545,18 +557,17 @@ func TestPlaylistSnapshotNeverGoesStale(t *testing.T) {
 	})
 
 	// Quarter-second chunks, so cuts land inside the run rather than only at
-	// its edges, and enough of them to scroll the window well past its
-	// capacity. Scrolling matters: until the window fills, push never takes its
-	// eviction branch and Retained is just nextSeq, so the assertions below
-	// would agree for the wrong reason.
+	// its edges, and enough of them to scroll the window well past its size.
+	// Scrolling matters: until a segment leaves the playlist, Retained is just
+	// nextSeq, so the assertions below would agree for the wrong reason.
 	const chunk = testRate / 4
 	const chunks = 80
 	for i := range chunks {
 		writeSamples(t, s, chunk, sampleTime(i*chunk))
 		requireSnapshotMatchesWindow(t, s, i)
 	}
-	require.Greater(t, s.nextSeq, uint64(s.segments.capacity),
-		"the window must have scrolled, or eviction went untested")
+	require.Greater(t, s.nextSeq, uint64(s.segments.size),
+		"the window must have scrolled, or Retained went untested")
 
 	// A stall re-anchors the timeline and cuts through a second path into
 	// cutSegment, which has its own publish to get wrong.
@@ -587,7 +598,7 @@ func requireSnapshotMatchesWindow(t *testing.T, s *Stream, step int) {
 	stats := s.Stats()
 	require.Equal(t, renderPlaylist(s.segments, s.targetDuration, s.closed), s.Playlist(),
 		"the snapshot must equal a fresh render of the window at step %d", step)
-	require.Equal(t, len(s.segments.retained()), stats.Retained, "Retained at step %d", step)
+	require.Equal(t, len(s.segments.listed), stats.Retained, "Retained at step %d", step)
 	require.Equal(t, s.nextSeq, stats.Segments, "Segments at step %d", step)
 	require.Equal(t, s.discontinuities, stats.Discontinuities, "Discontinuities at step %d", step)
 	require.Equal(t, s.lastSegmentPDT, stats.LastSegmentPDT, "LastSegmentPDT at step %d", step)
@@ -656,8 +667,8 @@ func TestCloseDoesNotEndThePlaylistBeforeTheFinalSegment(t *testing.T) {
 	// And the finished playlist is complete and terminated.
 	playlist := s.Playlist()
 	require.Contains(t, playlist, "#EXT-X-ENDLIST")
-	assert.Equal(t, len(s.segments.retained()), strings.Count(playlist, "#EXTINF"),
-		"the ended playlist must advertise every retained segment")
+	assert.Equal(t, len(s.segments.listed), strings.Count(playlist, "#EXTINF"),
+		"the ended playlist must advertise every listed segment")
 }
 
 func TestPlaylistBeforeAnySegment(t *testing.T) {
@@ -716,10 +727,10 @@ func TestStereoFrameSizing(t *testing.T) {
 	// mono-sized buffers here would halve the sample count silently, which is
 	// exactly the bug this test exists to catch.
 	require.NoError(t, s.Write(silence(testRate*6, stereo), testEpoch))
-	require.GreaterOrEqual(t, len(s.segments.retained()), 2)
+	require.GreaterOrEqual(t, len(s.segments.listed), 2)
 
 	var sum int
-	for _, seg := range s.segments.retained() {
+	for _, seg := range s.segments.listed {
 		sum += seg.Samples
 	}
 	assert.Greater(t, sum, testRate*3,
@@ -757,7 +768,7 @@ func TestInputClockCarryIsExact(t *testing.T) {
 		"the input clock must project the exact sample time, with no accumulated truncation")
 	assert.Zero(t, s.Stats().DriftCorrection, "an exact projection needs no correction")
 
-	for _, seg := range s.segments.retained() {
+	for _, seg := range s.segments.listed {
 		assert.False(t, seg.Discontinuity,
 			"an exact sample clock must never look like a stall")
 	}
@@ -791,7 +802,7 @@ func TestStallThresholdBoundary(t *testing.T) {
 			writeArrivals(t, s, interval, time.Second, 4*time.Second, func(at time.Duration) time.Duration { return at + tt.offset })
 
 			var sawBreak bool
-			for _, seg := range s.segments.retained() {
+			for _, seg := range s.segments.listed {
 				sawBreak = sawBreak || seg.Discontinuity
 			}
 			assert.Equal(t, tt.breaks, sawBreak)
@@ -813,7 +824,7 @@ func TestBackwardClockJumpIsDetected(t *testing.T) {
 	writeSamples(t, s, testRate*3, time.Time{}.Add(time.Hour))
 
 	var sawBreak bool
-	for _, seg := range s.segments.retained() {
+	for _, seg := range s.segments.listed {
 		sawBreak = sawBreak || seg.Discontinuity
 	}
 	assert.True(t, sawBreak, "a saturating backwards jump must break the timeline")
@@ -952,7 +963,7 @@ func TestDiscontinuitySequenceIsStableAcrossReloads(t *testing.T) {
 
 	seen := map[string]uint64{}
 	// The defect only manifests when a segment CARRYING a break is the oldest
-	// one retained, because that is the only position where the renderer emits
+	// one listed, because that is the only position where the renderer emits
 	// its EXT-X-DISCONTINUITY and the tag value must exclude it. A run that
 	// never reaches that position would pass with the bug fully restored, so
 	// count the visits and require them.
@@ -967,7 +978,7 @@ func TestDiscontinuitySequenceIsStableAcrossReloads(t *testing.T) {
 			at = at.Add(10 * time.Second) // stall
 		}
 
-		if w := s.segments.retained(); len(w) > 0 && w[0].Discontinuity {
+		if w := s.segments.listed; len(w) > 0 && w[0].Discontinuity {
 			headBreaks++
 		}
 		for name, ds := range computeDiscontinuitySeqs(t, s.Playlist()) {
@@ -1047,7 +1058,7 @@ func requirePacedPDT(t *testing.T, s *Stream, chunk, chunks int, pace, tolerance
 		writeSamples(t, s, chunk, testEpoch.Add(time.Duration(i)*pace))
 	}
 
-	segs := s.segments.retained()
+	segs := s.segments.listed
 	require.NotEmpty(t, segs)
 	sample := 0
 	for _, seg := range segs {
@@ -1189,7 +1200,7 @@ func TestLeadOfABacklogFades(t *testing.T) {
 	writeArrivals(t, s, interval, 10*time.Second+stall, end, fast)
 	require.Equal(t, uint64(1), s.Stats().Discontinuities, "only the stall is a break")
 
-	segs := s.segments.retained()
+	segs := s.segments.listed
 	sample := 0
 	for _, seg := range segs[:len(segs)-1] {
 		sample += seg.Samples
@@ -1461,7 +1472,7 @@ func TestWrongTimestampDoesNotOutlastItself(t *testing.T) {
 			assert.Equal(t, tt.breaks, s.Stats().Discontinuities)
 
 			sample := 0
-			for _, seg := range s.segments.retained() {
+			for _, seg := range s.segments.listed {
 				// The segment that holds the event may carry the wrong time, and an
 				// access unit that spans a break belongs to the segment after it.
 				if sample > (event+1)*samples || sample+seg.Samples < event*samples {
@@ -1518,7 +1529,7 @@ func TestDriftCorrectionIsSpreadOverSegments(t *testing.T) {
 
 			assert.Zero(t, s.Stats().Discontinuities)
 			assert.Equal(t, offset > 0, s.Stats().DriftCorrection > 0)
-			segs := s.segments.retained()
+			segs := s.segments.listed
 			require.Greater(t, len(segs), 1)
 			assert.Equal(t, testEpoch, segs[0].PDT, "audio that already arrived keeps its time")
 			for i, seg := range segs[1:] {
@@ -1531,7 +1542,7 @@ func TestDriftCorrectionIsSpreadOverSegments(t *testing.T) {
 			require.NotZero(t, s.pendingDrift)
 			resume := testEpoch.Add(time.Hour)
 			writeSamples(t, s, testRate*5, resume)
-			segs = s.segments.retained()
+			segs = s.segments.listed
 			i := slices.IndexFunc(segs, func(seg Segment) bool { return seg.Discontinuity })
 			require.Positive(t, i)
 			require.Less(t, i+1, len(segs))
@@ -1558,7 +1569,7 @@ func TestTimelineIgnoresMonotonicClock(t *testing.T) {
 		assert.Equal(t, s.nextSampleTime.Round(0), s.nextSampleTime)
 	}
 	assert.Equal(t, uint64(2), s.Stats().Discontinuities)
-	for _, seg := range s.segments.retained() {
+	for _, seg := range s.segments.listed {
 		assert.Equal(t, seg.PDT.Round(0), seg.PDT, "segment %d", seg.Seq)
 	}
 }
@@ -1574,7 +1585,7 @@ func TestStallBeforeFirstSegmentOnlyReanchors(t *testing.T) {
 	resume := testEpoch.Add(5 * time.Second)
 	writeSamples(t, s, testRate*4, resume)
 
-	segs := s.segments.retained()
+	segs := s.segments.listed
 	require.NotEmpty(t, segs)
 	assert.False(t, segs[0].Discontinuity)
 	assert.Equal(t, resume, segs[0].PDT)
@@ -1634,7 +1645,7 @@ func TestCutFailureDuringNormalWriteIsReported(t *testing.T) {
 	err := s.Write(silence(testRate*3, testChannels), testEpoch)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errFakeSegment)
-	assert.True(t, len(s.segments.retained()) == 0 || s.Stats().Failed)
+	assert.True(t, len(s.segments.listed) == 0 || s.Stats().Failed)
 }
 
 // TestNewRejectsSegmentTargetBelowOneAccessUnit covers the configurations that
@@ -1783,7 +1794,9 @@ func TestPlaylistAndStatsComeFromOneSnapshot(t *testing.T) {
 		assert.Equal(t, strings.Count(playlist, "#EXTINF"), stats.Retained,
 			"Retained must count the segments in the playlist returned with it, at write %d", i)
 		assert.Equal(t, s.Playlist(), playlist, "the playlist must match a plain Playlist call")
+		assert.True(t, s.Ready(stats.Retained), "Ready must count the same segments, at write %d", i)
+		assert.False(t, s.Ready(stats.Retained+1), "Ready must count the same segments, at write %d", i)
 		writeSamples(t, s, testRate/2, sampleTime(i*testRate/2))
 	}
-	require.Greater(t, s.nextSeq, uint64(s.segments.capacity), "the window must have scrolled")
+	require.Greater(t, s.nextSeq, uint64(s.segments.size), "the window must have scrolled")
 }

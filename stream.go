@@ -43,10 +43,15 @@ const (
 	// 20-bit field). A codec may accept a narrower range.
 	MaxSampleRate = 1<<20 - 1
 
-	// DefaultWindowSize is how many media segments the playlist advertises.
-	// It must stay above hls.js's liveSyncDurationCount (three by default),
-	// with headroom for a slow poller.
+	// DefaultWindowSize is the least number of media segments the playlist
+	// advertises once that many have been cut. It must stay above hls.js's
+	// liveSyncDurationCount (three by default), with headroom for a slow poller.
 	DefaultWindowSize = 6
+
+	// MaxWindowSize is the most a caller may ask for. Every cut renders the whole
+	// playlist and every client downloads it about once per segment. At this size
+	// it is 84 kB, over twice the audio of a two-second segment at 128 kbps.
+	MaxWindowSize = 1000
 
 	// defaultStallGapFraction divides the effective segment duration to give
 	// the default stall threshold, so the default tracks the configured
@@ -109,8 +114,11 @@ type Config struct {
 	// MinSegmentDuration and MaxSegmentDuration.
 	SegmentDuration time.Duration
 
-	// WindowSize is how many segments the playlist advertises and the stream
-	// keeps in memory. Zero selects DefaultWindowSize.
+	// WindowSize is the least number of segments the playlist advertises. It
+	// advertises more while they last less than three target durations together,
+	// which RFC 8216 requires. The stream usually keeps two to four times as much
+	// audio in memory; see Stream.Segment. Zero selects DefaultWindowSize; the
+	// maximum is MaxWindowSize.
 	WindowSize int
 
 	// MaxStallGap is how far the audio may fall behind its timestamps before the
@@ -170,11 +178,12 @@ type Stats struct {
 // encode cost is fixed however large the audience grows, while polling is the
 // one path that grows with it.
 //
-// Every field is immutable once stored. segments aliases the slice
+// Every field is immutable once stored. served and listed alias the slice
 // segmentWindow.push has finished with and will never write into again.
 type view struct {
 	playlist        string
-	segments        []Segment
+	served          []Segment
+	listed          []Segment
 	nextSeq         uint64
 	discontinuities uint64
 	lastSegmentPDT  time.Time
@@ -392,7 +401,7 @@ func New(cfg *Config) (*Stream, error) {
 		enc:                enc,
 		frag:               frag,
 		initSeg:            initSeg,
-		segments:           newSegmentWindow(windowSize),
+		segments:           newSegmentWindow(windowSize, segmentDuration),
 		targetSamples:      targetSamples,
 		maxSegmentDuration: segmentDuration,
 		targetDuration:     ceilSeconds(segmentDuration),
@@ -464,6 +473,8 @@ func (c *Config) validate() error {
 		return validationErr("hls: segment duration %s exceeds the maximum of %s", c.SegmentDuration, MaxSegmentDuration)
 	case c.WindowSize < 0:
 		return validationErr("hls: window size must not be negative, got %d", c.WindowSize)
+	case c.WindowSize > MaxWindowSize:
+		return validationErr("hls: window size %d exceeds the maximum of %d", c.WindowSize, MaxWindowSize)
 	case c.MaxStallGap < 0:
 		return validationErr("hls: max stall gap must not be negative, got %s", c.MaxStallGap)
 	}
@@ -710,8 +721,8 @@ func (s *Stream) cutSegment() error {
 	}
 	s.segments.push(&Segment{
 		Seq: s.nextSeq,
-		// Capacity clipped to length for the same reason segmentWindow.retained
-		// clips: segBufHint deliberately over-sizes the arena, so an unclipped
+		// Capacity clipped to length for the same reason segmentWindow.push
+		// allocates the exact length: segBufHint deliberately over-sizes the arena, so an unclipped
 		// slice would let a handler's append write into bytes another handler
 		// is still streaming.
 		Data:             data[:len(data):len(data)],
@@ -769,7 +780,8 @@ func (s *Stream) cutSegment() error {
 func (s *Stream) publishView(ended bool) {
 	s.view.Store(&view{
 		playlist:        renderPlaylist(s.segments, s.targetDuration, ended),
-		segments:        s.segments.retained(),
+		served:          s.segments.served,
+		listed:          s.segments.listed,
 		nextSeq:         s.nextSeq,
 		discontinuities: s.discontinuities,
 		lastSegmentPDT:  s.lastSegmentPDT,
@@ -835,11 +847,17 @@ func (s *Stream) InitSegment() []byte {
 	return s.initSeg
 }
 
-// Segment returns the retained media segment with the given sequence number.
-// It reports false once the segment has scrolled out of the window, which is
-// what a client that fell too far behind should see as a 404.
+// Segment returns the media segment with the given sequence number. It reports
+// false before the segment is cut and some time after it left the playlist, which
+// is what a client that fell too far behind should see as a 404.
+//
+// A segment that leaves the playlist stays available for its own duration plus
+// that of the longest playlist that listed it, as RFC 8216 section 6.2.2 requires.
+// The stream reads no clock, so it goes by the audio cut since then. Audio that
+// arrives in one piece longer than SegmentDuration, such as a burst or the backlog
+// after a stall, shortens that time by about the difference.
 func (s *Stream) Segment(seq uint64) (Segment, bool) {
-	return findSegment(s.view.Load().segments, seq)
+	return findSegment(s.view.Load().served, seq)
 }
 
 // Playlist returns the current HLS media playlist.
@@ -858,7 +876,7 @@ func (s *Stream) Playlist() string {
 // handed a one-segment playlist spends a full reload cycle waiting, which is
 // audible as a delayed start.
 func (s *Stream) Ready(n int) bool {
-	return len(s.view.Load().segments) >= n
+	return len(s.view.Load().listed) >= n
 }
 
 // Stats returns a point-in-time view of the stream's health.
@@ -895,7 +913,7 @@ func (s *Stream) PlaylistAndStats() (playlist string, stats Stats) {
 func (s *Stream) statsFrom(v *view) Stats {
 	return Stats{
 		Segments:        v.nextSeq,
-		Retained:        len(v.segments),
+		Retained:        len(v.listed),
 		Discontinuities: v.discontinuities,
 		LastSegmentPDT:  v.lastSegmentPDT,
 		DriftCorrection: time.Duration(s.driftCorrection.Load()),

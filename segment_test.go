@@ -2,6 +2,7 @@ package hls
 
 import (
 	"math"
+	"math/rand/v2"
 	"slices"
 	"testing"
 	"time"
@@ -40,31 +41,9 @@ func TestParseSegmentNameRejectsJunk(t *testing.T) {
 	}
 }
 
-func TestSegmentWindowEvictionDropsDataReference(t *testing.T) {
-	t.Parallel()
-
-	w := newSegmentWindow(2)
-	for i := range uint64(3) {
-		w.push(&Segment{Seq: i, Data: []byte{byte(i)}})
-	}
-
-	require.Len(t, w.retained(), 2)
-	assert.Equal(t, uint64(1), w.mediaSequence())
-
-	_, ok := findSegment(w.retained(), 0)
-	assert.False(t, ok, "the evicted segment must be gone")
-
-	// The window holds the two newest segments in order. This is the
-	// observable half of eviction; that the evicted payload also becomes
-	// collectable follows from push building a slice that simply omits the
-	// evicted header, which cannot be asserted directly without a finalizer.
-	assert.Equal(t, []byte{1}, w.retained()[0].Data)
-	assert.Equal(t, []byte{2}, w.retained()[1].Data)
-}
-
 // TestSegmentWindowPushLeavesPublishedSliceAlone pins the invariant the
-// lock-free read side rests on. Stream hands the slice retained returns straight
-// to playlist renders and segment lookups with no lock held, so if push ever
+// lock-free read side rests on. Stream hands the window's slices straight to
+// playlist renders and segment lookups with no lock held, so if push ever
 // went back to shifting headers down in place, a reader walking the previous
 // slice would see segments change underneath it: a client could be served one
 // segment's bytes under another's sequence number, and no test that only reads
@@ -72,19 +51,23 @@ func TestSegmentWindowEvictionDropsDataReference(t *testing.T) {
 func TestSegmentWindowPushLeavesPublishedSliceAlone(t *testing.T) {
 	t.Parallel()
 
-	const capacity = 3
-	w := newSegmentWindow(capacity)
-	for i := range uint64(capacity) {
-		w.push(&Segment{Seq: i, Data: []byte{byte(i)}})
+	// More than the window keeps, so that the second round replaces all of it.
+	const segments = 20
+	w := newSegmentWindow(3, DefaultSegmentDuration)
+	pushFrom := func(first uint64) {
+		for i := range uint64(segments) {
+			seq := first + i
+			w.push(&Segment{Seq: seq, Data: []byte{byte(seq)}, Duration: DefaultSegmentDuration})
+		}
 	}
+	pushFrom(0)
 
-	// What a reader would be holding across the next few cuts.
-	published := w.retained()
+	// What a reader would be holding across the next cuts.
+	published := w.served
 	before := slices.Clone(published)
+	require.Positive(t, before[0].Seq, "push must have dropped a segment, or it had nothing to shift")
 
-	for i := range uint64(capacity * 2) {
-		w.push(&Segment{Seq: uint64(capacity) + i, Data: []byte{byte(capacity) + byte(i)}})
-	}
+	pushFrom(segments)
 
 	assert.Equal(t, before, published, "a published window must be immutable once handed out")
 }
@@ -117,39 +100,6 @@ func TestCeilSeconds(t *testing.T) {
 	}
 }
 
-func TestSegmentWindowNeverGrowsPastCapacity(t *testing.T) {
-	t.Parallel()
-
-	w := newSegmentWindow(3)
-	assert.Empty(t, w.retained())
-	for i := range uint64(5) {
-		w.push(&Segment{Seq: i})
-	}
-	assert.Len(t, w.retained(), 3, "the window never grows past its capacity")
-}
-
-// TestNewSegmentWindowRaisesDegenerateCapacity guards the audio goroutine: push
-// re-slices the retained segments once the window is full, so a zero capacity
-// would treat an empty window as full and panic on the first segment, with
-// nothing to recover it.
-func TestNewSegmentWindowRaisesDegenerateCapacity(t *testing.T) {
-	t.Parallel()
-
-	for _, capacity := range []int{-1, 0} {
-		// The constructor is inside the closure too: without the raise, a
-		// capacity of -1 panics in make() rather than in push, and a panic out
-		// here takes the whole test binary down instead of failing this case.
-		var w *segmentWindow
-		assert.NotPanics(t, func() {
-			w = newSegmentWindow(capacity)
-			w.push(&Segment{Seq: 1})
-			w.push(&Segment{Seq: 2})
-		})
-		require.NotNil(t, w)
-		assert.Len(t, w.retained(), 1)
-	}
-}
-
 func TestSampleClockIsExactAcrossManyConversions(t *testing.T) {
 	t.Parallel()
 
@@ -167,28 +117,168 @@ func TestSampleClockIsExactAcrossManyConversions(t *testing.T) {
 	assert.Equal(t, want, total)
 }
 
-// TestRetainedExposesNoSpareCapacity pins the clip in retained.
+// TestWindowExposesNoSpareCapacity pins that push allocates the exact length.
 //
-// The guarantee is about capacity, so that is what this asserts. Until the
-// window fills, its backing array has spare slots; an unclipped slice would let
-// a caller's append write into slots the array still owns, which is the array a
-// concurrent reader is walking. Nothing in the tree appends to a retained slice
-// today, and that is the point: the first caller that does must get its own
-// storage rather than silently reach into a published window.
-func TestRetainedExposesNoSpareCapacity(t *testing.T) {
+// With spare capacity, a caller's append would write into slots the array still
+// owns, which is the array a concurrent reader is walking. Nothing in the tree
+// appends to a published slice today, and that is the point: the first caller
+// that does must get its own storage rather than silently reach into a published
+// window.
+func TestWindowExposesNoSpareCapacity(t *testing.T) {
 	t.Parallel()
 
-	w := newSegmentWindow(4)
+	w := newSegmentWindow(4, DefaultSegmentDuration)
 	w.push(&Segment{Seq: 0})
 	w.push(&Segment{Seq: 1})
 
-	published := w.retained()
-	require.Len(t, published, 2, "the window is deliberately left short of capacity")
-	assert.Equal(t, len(published), cap(published),
-		"a published window must not hand out capacity into its own array")
+	for name, published := range map[string][]Segment{"served": w.served, "listed": w.listed} {
+		require.Len(t, published, 2, "%s is deliberately left short of the window size", name)
+		assert.Equal(t, len(published), cap(published),
+			"%s must not hand out capacity into the window's own array", name)
+	}
+}
 
-	// An append therefore reallocates, and the window is unaffected by it.
-	grown := append(published, Segment{Seq: 99}) //nolint:gocritic // the reallocation is the assertion
-	assert.Len(t, w.retained(), 2, "the window must not have grown")
-	assert.Equal(t, uint64(99), grown[2].Seq)
+// windowSources are streams that differ in how many segments it takes to keep
+// three target durations listed. feed calls write once per piece of audio, with
+// its length in samples and how much audio was lost before it.
+var windowSources = []struct {
+	name         string
+	config       Config
+	frameSamples int
+	feed         func(write func(samples int, lost time.Duration))
+}{
+	{"steady", Config{}, aacFrame, func(write func(int, time.Duration)) {
+		for range 600 {
+			write(testRate/10, 0)
+		}
+	}},
+	// Segments of exactly the target duration, so that three are just enough.
+	{"window of one", Config{WindowSize: 1}, testRate / 50, func(write func(int, time.Duration)) {
+		for range 600 {
+			write(testRate/10, 0)
+		}
+	}},
+	{"shortest segments", Config{SegmentDuration: MinSegmentDuration}, aacFrame, func(write func(int, time.Duration)) {
+		for range 1000 {
+			write(aacFrame, 0)
+		}
+	}},
+	// Every break cuts a segment short, down to a single access unit.
+	{"breaks at random", Config{}, aacFrame, func(write func(int, time.Duration)) {
+		rnd := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // a fixed seed keeps the run repeatable
+		for range 5000 {
+			var lost time.Duration
+			if rnd.IntN(3) == 0 {
+				lost = DefaultSegmentDuration
+			}
+			write(aacFrame*(1+rnd.IntN(8)), lost)
+		}
+	}},
+	{"breaks for a while", Config{}, aacFrame, func(write func(int, time.Duration)) {
+		for i := range 3000 {
+			var lost time.Duration
+			if i >= 1000 && i < 1400 {
+				lost = DefaultSegmentDuration
+			}
+			write(aacFrame, lost)
+		}
+	}},
+}
+
+// forEachCut feeds every one of windowSources to a stream of its own. It calls
+// start with the stream, and the function start returns with the view that each
+// cut publishes.
+func forEachCut(t *testing.T, start func(t *testing.T, s *Stream) (onCut func(*view))) {
+	t.Helper()
+	for _, src := range windowSources {
+		t.Run(src.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := src.config
+			cfg.Codec = newFakeCodec(&fakeCodecOptions{frameSizes: []int{src.frameSamples}})
+			cfg.SampleRate, cfg.Channels = testRate, testChannels
+			s, err := New(&cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close() })
+
+			onCut := start(t, s)
+			at, cuts := testEpoch, uint64(0)
+			src.feed(func(samples int, lost time.Duration) {
+				at = at.Add(lost)
+				writeSamples(t, s, samples, at)
+				at = at.Add(time.Duration(samples) * time.Second / testRate)
+				if v := s.view.Load(); v.nextSeq > cuts {
+					cuts++
+					require.Equal(t, cuts, v.nextSeq, "a write must not cut twice, or a playlist goes unchecked")
+					onCut(v)
+				}
+			})
+			require.Positive(t, s.view.Load().served[0].Seq, "the run must be long enough to drop a segment")
+		})
+	}
+}
+
+func totalDuration(segments []Segment) (sum time.Duration) {
+	for i := range segments {
+		sum += segments[i].Duration
+	}
+	return sum
+}
+
+// TestPlaylistKeepsThreeTargetDurations: RFC 8216 section 6.2.2 forbids removing
+// a segment if that leaves less than three target durations in the playlist.
+func TestPlaylistKeepsThreeTargetDurations(t *testing.T) {
+	t.Parallel()
+
+	forEachCut(t, func(t *testing.T, s *Stream) func(*view) {
+		t.Helper()
+		size := s.segments.size
+		required := 3 * time.Duration(s.targetDuration) * time.Second
+		return func(v *view) {
+			if v.listed[0].Seq > 0 {
+				require.GreaterOrEqual(t, len(v.listed), size)
+				require.GreaterOrEqual(t, totalDuration(v.listed), required)
+			}
+			// Without its oldest segment the list would be too short, so it also
+			// shrinks again after a run of short segments.
+			rest := v.listed[1:]
+			require.True(t, len(rest) < size || totalDuration(rest) < required, "%d segments listed", len(v.listed))
+		}
+	})
+}
+
+// TestSegmentOutlivesThePlaylist: RFC 8216 section 6.2.2 keeps a segment
+// available after it leaves the playlist, for its own duration plus that of the
+// longest playlist that listed it.
+func TestSegmentOutlivesThePlaylist(t *testing.T) {
+	t.Parallel()
+
+	forEachCut(t, func(t *testing.T, s *Stream) func(*view) {
+		t.Helper()
+		var (
+			now    time.Duration // the audio cut so far
+			owed   = map[uint64]time.Duration{}
+			left   = map[uint64]time.Duration{} // when a segment left the playlist
+			oldest uint64                       // the first one not known to be gone
+		)
+		return func(v *view) {
+			now += v.listed[len(v.listed)-1].Duration
+			listed := totalDuration(v.listed)
+			for seq := oldest; seq < v.nextSeq; seq++ {
+				seg, ok := s.Segment(seq)
+				if ok && seq >= v.listed[0].Seq {
+					owed[seq] = max(owed[seq], seg.Duration+listed)
+					continue
+				}
+				if _, seen := left[seq]; !seen {
+					left[seq] = now
+				}
+				if !ok {
+					// One segment more, because audio can arrive that much at once.
+					require.GreaterOrEqual(t, now-left[seq], owed[seq]+s.maxSegmentDuration, "segment %d", seq)
+					oldest = seq + 1
+				}
+			}
+			require.Less(t, totalDuration(v.served), s.segments.servedDuration+s.maxSegmentDuration, "memory must stay bounded")
+		}
+	})
 }

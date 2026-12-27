@@ -185,7 +185,7 @@ func TestAACLCStreamProducesPlayableSegments(t *testing.T) {
 	assert.NotContains(t, playlist, "CODECS",
 		"CODECS belongs to a master playlist; this is a media playlist")
 	assert.Equal(t, stats.Retained, strings.Count(playlist, "#EXTINF"),
-		"the playlist must advertise exactly the retained segments")
+		"the playlist must advertise exactly as many segments as Stats reports")
 }
 
 // stubEncoder reports a fixed decoder config and priming without encoding

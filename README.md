@@ -137,10 +137,11 @@ refuses further writes (wrapping `hls.ErrFailed`) rather than continuing with a
 silently corrupted timeline. Tear it down and build a new one; `Close` is
 idempotent and safe on every path.
 
-**Bounded memory.** The playlist advertises a sliding window (six segments by
-default) and evicted segments are dropped; memory use is constant no matter how
-long the stream runs. At the default 2-second segments and 96 kbps, a stream
-retains on the order of 150 kB.
+**Bounded memory.** The playlist advertises a sliding window of at least three
+target durations (and at least six segments by default). A segment that leaves it
+stays available for a while, so that a slow client can still fetch it, and is then
+dropped; memory use is constant no matter how long the stream runs. At the default
+2-second segments and 96 kbps, a stream holds about 370 kB.
 
 ## Limits
 

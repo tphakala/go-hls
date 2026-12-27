@@ -46,7 +46,7 @@ const (
 // playlist tag. Players determine the codec by probing the init segment named
 // by EXT-X-MAP.
 func renderPlaylist(w *segmentWindow, targetDuration int, ended bool) string {
-	segs := w.retained()
+	segs := w.listed
 
 	var b strings.Builder
 	b.Grow(playlistFixedLines*playlistBytesPerHeaderLine + len(segs)*playlistBytesPerSegment)

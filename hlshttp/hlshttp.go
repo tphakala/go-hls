@@ -90,7 +90,7 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		seg, ok := h.s.Segment(seq)
 		if !ok {
-			// Evicted from the window, or not yet cut. A client that fell
+			// No longer kept, or not yet cut. A client that fell
 			// behind treats the 404 as its signal to resync via the playlist.
 			http.NotFound(w, r)
 			return
