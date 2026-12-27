@@ -508,8 +508,9 @@ func (s *Stream) audioErr(err error) error {
 // looks like a stall. Setting it back by more than MaxStallGap declares a
 // discontinuity too, if ts then goes back by more than the write is long and the
 // audio was not late. Late audio hides as much of the step as it is late: by the
-// time since the previous write, the interval between bursts, or a loss that was
-// absorbed as drift.
+// time since the previous write or the interval between bursts, and after a loss
+// of up to MaxStallGap or a timestamp that was too early, until the difference has
+// been absorbed as drift.
 //
 // An encode failure latches the stream: the timeline cannot be reconciled with
 // audio that was consumed but never encoded, so every later Write is refused
