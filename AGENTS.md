@@ -104,7 +104,7 @@ Run `task check:all` before pushing. CI jobs: Test (ubuntu, macOS, Windows; race
 
 ## Review guidance
 
-For CodeRabbit, Copilot and human reviewers. Rate findings on what a caller of the library would see.
+Rate findings on what a caller of the library would see.
 
 Flag these, they are real defects here:
 
