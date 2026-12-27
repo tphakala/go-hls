@@ -118,7 +118,7 @@ type Config struct {
 	// go back; see Write. Zero selects half the effective SegmentDuration.
 	//
 	// It should be no shorter than the interval between bursts if the source
-	// sends audio in bursts, and no shorter than a packet if the source splits
+	// sends audio in bursts, and longer than a packet if the source splits
 	// packets into writes that each carry their own capture time. Otherwise audio
 	// that is not missing anything can declare discontinuities.
 	MaxStallGap time.Duration
@@ -493,14 +493,16 @@ func (s *Stream) audioErr(err error) error {
 // Audio that arrives early, like a burst or the backlog after a network stall,
 // is missing nothing and declares no discontinuity, as long as MaxStallGap fits
 // the source; see Config.MaxStallGap. The next write cuts its lead over the
-// timestamps to MaxStallGap, and the rest fades at the same rate. Until it has, a
-// loss is declared only when it exceeds the lead by more than MaxStallGap. That
-// can hide up to twice MaxStallGap, and as much more as the last write is long if
-// the source stamps on arrival.
+// timestamps to MaxStallGap, and the rest fades at the same rate unless more early
+// audio keeps it up. After a backlog, a loss is declared only when it exceeds what
+// is left of the lead by more than MaxStallGap. That can hide up to twice
+// MaxStallGap, and as much more as the last write is long if the source stamps on
+// arrival.
 //
-// When the audio of a declared stall arrives after all, the published times are
-// ahead by the length of that audio, and recover by at most a thousandth of each
-// segment.
+// The published times run ahead too: by the length of a backlog that follows a
+// declared stall or starts the stream, which they recover by at most a thousandth
+// of each segment, and by up to the interval between bursts for as long as the
+// source sends in bursts.
 //
 // Only the wall clock reading of ts is used, so setting the system clock forward
 // looks like a stall. Setting it back by more than MaxStallGap declares a
