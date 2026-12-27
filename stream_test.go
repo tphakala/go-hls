@@ -1299,6 +1299,30 @@ func TestBackdatedWritesAreNotAClockStep(t *testing.T) {
 	}
 }
 
+// TestClockSetBackIsDeclared: the step shows less in the timestamps the longer
+// the writes are, and a slow source clock must not hide it over time.
+func TestClockSetBackIsDeclared(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		interval, run, step time.Duration
+	}{
+		"long writes": {500 * time.Millisecond, 10 * time.Second, 1200 * time.Millisecond},
+		"long run":    {100 * time.Millisecond, 10 * time.Minute, 1050 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+
+			slow := func(at time.Duration) time.Duration { return at + at/2000 } // 500 ppm
+			writeArrivals(t, s, tt.interval, 0, tt.run, slow)
+			require.Zero(t, s.Stats().Discontinuities)
+			writeArrivals(t, s, tt.interval, tt.run, tt.run+5*time.Second, func(at time.Duration) time.Duration { return slow(at) - tt.step })
+			assert.Equal(t, uint64(1), s.Stats().Discontinuities)
+		})
+	}
+}
+
 // TestClockSetBackAfterAHiddenLossIsDeclared: a loss that the lead of a backlog
 // covers leaves the timestamps ahead of the audio. A step of the clock has to be
 // measured from where they are now.
