@@ -83,7 +83,7 @@ func TestNewClosesEncoderWhenContainerInitFails(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.NotNil(t, enc, "the encoder should have been built before the container rejected the config")
-	assert.True(t, enc.closed, "New must Close the encoder it built when a later step fails")
+	assert.Equal(t, 1, enc.closes, "New must Close the encoder it built when a later step fails")
 }
 
 // TestNewClosesEncoderWhenTheCodecPanics: the caller gets no Stream, so nobody
@@ -98,7 +98,7 @@ func TestNewClosesEncoderWhenTheCodecPanics(t *testing.T) {
 	}
 	require.PanicsWithValue(t, errFakeEncoder, func() { _, _ = New(&cfg) })
 	require.NotNil(t, enc, "the encoder should have been built before the panic")
-	assert.True(t, enc.closed, "the encoder must be released")
+	assert.Equal(t, 1, enc.closes, "the encoder must be released")
 }
 
 // TestNewReportsBothErrorsWhenEncoderCloseAlsoFails covers the doubly-unhappy
@@ -153,7 +153,8 @@ func TestErrorFromEmitIsNotLost(t *testing.T) {
 
 		t.Run(tt.name+" in Close", func(t *testing.T) {
 			t.Parallel()
-			s := newTestStream(t, &fakeCodecOptions{onEmitErr: tt.onEmitErr, tailSamples: aacFrame})
+			var enc *fakeEncoder
+			s := newTestStream(t, &fakeCodecOptions{onEmitErr: tt.onEmitErr, tailSamples: aacFrame, captured: &enc})
 			// Fill the segment, so that the tail does not fit and forces a cut.
 			full := s.targetSamples / aacFrame * aacFrame
 			writeSamples(t, s, full, testEpoch)
@@ -162,6 +163,7 @@ func TestErrorFromEmitIsNotLost(t *testing.T) {
 
 			require.ErrorIs(t, s.Close(), errFakeSegment)
 			assert.Zero(t, s.Stats().Segments)
+			assert.Equal(t, 1, enc.closes, "the encoder must be released once")
 		})
 	}
 }
@@ -196,7 +198,7 @@ func TestPanicInWriteLatchesTheStream(t *testing.T) {
 			assert.True(t, s.Stats().Failed)
 			require.ErrorIs(t, s.Write(silence(testRate, testChannels), at.Add(time.Second)), ErrFailed)
 			require.NoError(t, s.Close(), "Close must not flush an encoder that panicked")
-			assert.True(t, enc.closed, "the encoder must be released")
+			assert.Equal(t, 1, enc.closes, "the encoder must be released")
 		})
 	}
 }
@@ -211,7 +213,7 @@ func TestPanicInFlushStillEndsTheStream(t *testing.T) {
 	writeSamples(t, s, testRate, testEpoch)
 
 	require.PanicsWithValue(t, errFakeEncoder, func() { _ = s.Close() })
-	assert.True(t, enc.closed, "the encoder must be released")
+	assert.Equal(t, 1, enc.closes, "the encoder must be released")
 	assert.Contains(t, s.Playlist(), "#EXT-X-ENDLIST")
 	assert.False(t, s.Stats().Failed, "Failed is about Write, as after an error from Flush")
 	assert.NoError(t, s.Close(), "a second Close has nothing left to do")

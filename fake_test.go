@@ -103,7 +103,7 @@ type fakeEncoder struct {
 	stamps []byte
 
 	emitted int
-	closed  bool
+	closes  int
 	scratch []byte
 }
 
@@ -201,10 +201,10 @@ func fakeFLACStreamInfo(sampleRate, channels int) []byte {
 func (f *fakeEncoder) Delay() int { return f.delay }
 
 func (f *fakeEncoder) Close() error {
-	if f.closed {
+	f.closes++
+	if f.closes > 1 {
 		return errFakeClosedTwice
 	}
-	f.closed = true
 	return f.closeErr
 }
 

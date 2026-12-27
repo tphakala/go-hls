@@ -131,7 +131,7 @@ func TestNewClosesEncoderWhenContainerSetupFails(t *testing.T) {
 	_, err := New(&Config{Codec: codec, SampleRate: testRate, Channels: testChannels, BitrateKbps: testBitrate})
 	require.Error(t, err)
 	require.NotNil(t, enc)
-	assert.True(t, enc.closed, "encoder must be closed when the stream cannot be built")
+	assert.Equal(t, 1, enc.closes, "encoder must be closed when the stream cannot be built")
 }
 
 func TestSegmentsCutOnAccessUnitBoundaries(t *testing.T) {
@@ -354,7 +354,7 @@ func TestCloseFlushesTailAndEndsPlaylist(t *testing.T) {
 
 	assert.NotEmpty(t, s.segments.listed, "Close must publish the buffered audio as a final segment")
 	require.NotNil(t, enc)
-	assert.True(t, enc.closed, "Close must release the encoder")
+	assert.Equal(t, 1, enc.closes, "Close must release the encoder")
 
 	playlist := s.Playlist()
 	assert.Contains(t, playlist, "#EXT-X-ENDLIST", "a closed stream must stop clients polling")
@@ -874,7 +874,7 @@ func TestNewRejectsNilConfigAndBadEncoder(t *testing.T) {
 	_, err = New(base(&fakeCodecOptions{writerErr: errFakeEncoder, captured: &enc}))
 	require.ErrorIs(t, err, errFakeEncoder)
 	require.NotNil(t, enc)
-	assert.True(t, enc.closed, "a container failure must still release the encoder")
+	assert.Equal(t, 1, enc.closes, "a container failure must still release the encoder")
 }
 
 func TestCloseReportsFlushAndEncoderErrors(t *testing.T) {
@@ -885,6 +885,16 @@ func TestCloseReportsFlushAndEncoderErrors(t *testing.T) {
 		s := newTestStream(t, &fakeCodecOptions{flushErr: errFakeEncoder})
 		writeSamples(t, s, aacFrame, testEpoch)
 		require.ErrorIs(t, s.Close(), errFakeEncoder)
+	})
+
+	t.Run("the last segment cannot be cut", func(t *testing.T) {
+		t.Parallel()
+		var enc *fakeEncoder
+		s := newTestStream(t, &fakeCodecOptions{captured: &enc})
+		writeSamples(t, s, aacFrame, testEpoch)
+		s.appendSegment = func([]byte) ([]byte, error) { return nil, errFakeSegment }
+		require.ErrorIs(t, s.Close(), errFakeSegment)
+		assert.Equal(t, 1, enc.closes, "the encoder must be released once")
 	})
 
 	t.Run("close error", func(t *testing.T) {
@@ -1601,7 +1611,7 @@ func TestCloseWithoutAudioPublishesNothing(t *testing.T) {
 
 	assert.Zero(t, s.Stats().Segments)
 	assert.Contains(t, s.Playlist(), "#EXT-X-ENDLIST")
-	assert.True(t, enc.closed, "the encoder must still be released")
+	assert.Equal(t, 1, enc.closes, "the encoder must still be released")
 }
 
 // errFakeSegment is returned by a stream whose segment flush is made to fail.
@@ -1691,7 +1701,7 @@ func TestNewRejectsSegmentTargetBelowOneAccessUnit(t *testing.T) {
 			assert.Nil(t, s)
 			assert.Contains(t, err.Error(), tt.errMsg)
 			require.NotNil(t, enc)
-			assert.True(t, enc.closed, "a rejected configuration must still release the encoder")
+			assert.Equal(t, 1, enc.closes, "a rejected configuration must still release the encoder")
 		})
 	}
 }
