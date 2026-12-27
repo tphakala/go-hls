@@ -30,7 +30,7 @@ const (
 	// playlistFixedLines is the number of header lines rendered before the
 	// segment list, and playlistBytesPerHeaderLine a generous estimate of one
 	// such line. Both are used only to pre-size the builder.
-	playlistFixedLines         = 6
+	playlistFixedLines         = 7
 	playlistBytesPerHeaderLine = 32
 
 	// playlistBytesPerSegment is a generous per-segment estimate for
@@ -46,7 +46,7 @@ const (
 // playlist tag. Players determine the codec by probing the init segment named
 // by EXT-X-MAP.
 func renderPlaylist(w *segmentWindow, targetDuration int, ended bool) string {
-	segs := w.retained()
+	segs := w.listed
 
 	var b strings.Builder
 	b.Grow(playlistFixedLines*playlistBytesPerHeaderLine + len(segs)*playlistBytesPerSegment)
@@ -63,12 +63,12 @@ func renderPlaylist(w *segmentWindow, targetDuration int, ended bool) string {
 	b.WriteString(strconv.Itoa(targetDuration))
 	b.WriteString("\n#EXT-X-MEDIA-SEQUENCE:")
 	b.WriteString(strconv.FormatUint(w.mediaSequence(), 10))
+	// Written while it is still zero too. RFC 8216 section 6.2.2 requires the tag
+	// once segments leave a playlist that has a break in it, and section 6.2.1 does
+	// not allow adding a header line to a playlist that is already being served.
+	b.WriteString("\n#EXT-X-DISCONTINUITY-SEQUENCE:")
+	b.WriteString(strconv.FormatUint(w.discontinuitySequence(), 10))
 	b.WriteString("\n")
-	if ds := w.discontinuitySequence(); ds != 0 {
-		b.WriteString("#EXT-X-DISCONTINUITY-SEQUENCE:")
-		b.WriteString(strconv.FormatUint(ds, 10))
-		b.WriteString("\n")
-	}
 	// EXT-X-MAP is emitted even for an empty window so that a player polling
 	// during the first segment's worth of audio already knows the init segment
 	// and can fetch it before any media arrives.

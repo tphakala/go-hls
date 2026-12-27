@@ -106,7 +106,7 @@ func fillWindow(b *testing.B, s *hls.Stream) time.Time {
 // those bytes go to HTTP handlers that may still be reading them, so the arena
 // can never be reused), each cut allocates the copy-on-write window slice, the
 // snapshot, and the playlist render: measured at 15 allocations and about
-// 1.6 KB, once per segment per stream.
+// 2.4 KB, once per segment per stream.
 //
 // So allocs/op is NOT uniformly zero here and a non-zero value is not by itself
 // a regression: BenchmarkStreamWrite32k reports 2 because a 32 KiB write is

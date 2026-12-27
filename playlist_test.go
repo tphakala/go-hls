@@ -14,7 +14,7 @@ func TestRenderPlaylistGolden(t *testing.T) {
 	t.Parallel()
 
 	base := time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC)
-	r := newSegmentWindow(3)
+	r := newSegmentWindow(3, DefaultSegmentDuration)
 	r.push(&Segment{Seq: 7, Samples: 96256, Duration: 2005333333 * time.Nanosecond, PDT: base})
 	r.push(&Segment{Seq: 8, Samples: 96256, Duration: 2005333334 * time.Nanosecond, PDT: base.Add(2005333333 * time.Nanosecond)})
 
@@ -23,6 +23,7 @@ func TestRenderPlaylistGolden(t *testing.T) {
 #EXT-X-INDEPENDENT-SEGMENTS
 #EXT-X-TARGETDURATION:2
 #EXT-X-MEDIA-SEQUENCE:7
+#EXT-X-DISCONTINUITY-SEQUENCE:0
 #EXT-X-MAP:URI="init.mp4"
 #EXT-X-PROGRAM-DATE-TIME:2026-07-21T12:00:00.000Z
 #EXTINF:2.005333,
@@ -34,13 +35,13 @@ segment8.m4s
 	assert.Equal(t, want, renderPlaylist(r, 2, false))
 }
 
-// TestRenderPlaylistWithDiscontinuityGolden covers the tags that only appear
-// once a source has stalled and the earlier segments have scrolled away.
+// TestRenderPlaylistWithDiscontinuityGolden covers EXT-X-DISCONTINUITY and a
+// discontinuity sequence above zero, which appear once a source has stalled.
 func TestRenderPlaylistWithDiscontinuityGolden(t *testing.T) {
 	t.Parallel()
 
 	base := time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC)
-	r := newSegmentWindow(2)
+	r := newSegmentWindow(2, DefaultSegmentDuration)
 	r.push(&Segment{Seq: 40, Duration: 2 * time.Second, PDT: base, DiscontinuitySeq: 2})
 	// A segment preceded by EXT-X-DISCONTINUITY carries its predecessor's
 	// discontinuity sequence number plus one, so that the number a client
@@ -78,7 +79,7 @@ func TestRenderPlaylistEndedGolden(t *testing.T) {
 	t.Parallel()
 
 	base := time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC)
-	r := newSegmentWindow(2)
+	r := newSegmentWindow(2, DefaultSegmentDuration)
 	r.push(&Segment{Seq: 0, Duration: 1500 * time.Millisecond, PDT: base})
 
 	want := `#EXTM3U
@@ -86,6 +87,7 @@ func TestRenderPlaylistEndedGolden(t *testing.T) {
 #EXT-X-INDEPENDENT-SEGMENTS
 #EXT-X-TARGETDURATION:2
 #EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-DISCONTINUITY-SEQUENCE:0
 #EXT-X-MAP:URI="init.mp4"
 #EXT-X-PROGRAM-DATE-TIME:2026-07-21T12:00:00.000Z
 #EXTINF:1.500000,
@@ -105,9 +107,10 @@ func TestRenderPlaylistEmptyGolden(t *testing.T) {
 #EXT-X-INDEPENDENT-SEGMENTS
 #EXT-X-TARGETDURATION:2
 #EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-DISCONTINUITY-SEQUENCE:0
 #EXT-X-MAP:URI="init.mp4"
 `
-	assert.Equal(t, want, renderPlaylist(newSegmentWindow(6), 2, false))
+	assert.Equal(t, want, renderPlaylist(newSegmentWindow(6, DefaultSegmentDuration), 2, false))
 }
 
 func TestFormatEXTINF(t *testing.T) {

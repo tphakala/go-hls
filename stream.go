@@ -43,10 +43,15 @@ const (
 	// 20-bit field). A codec may accept a narrower range.
 	MaxSampleRate = 1<<20 - 1
 
-	// DefaultWindowSize is how many media segments the playlist advertises.
-	// It must stay above hls.js's liveSyncDurationCount (three by default),
-	// with headroom for a slow poller.
+	// DefaultWindowSize is the least number of media segments the playlist
+	// advertises once that many have been cut. It must stay above hls.js's
+	// liveSyncDurationCount (three by default), with headroom for a slow poller.
 	DefaultWindowSize = 6
+
+	// MaxWindowSize is the most a caller may ask for. Every cut renders the whole
+	// playlist and every client downloads it about once per segment. At this size
+	// it is 84 kB, over twice the audio of a two-second segment at 128 kbps.
+	MaxWindowSize = 1000
 
 	// defaultStallGapFraction divides the effective segment duration to give
 	// the default stall threshold, so the default tracks the configured
@@ -109,8 +114,11 @@ type Config struct {
 	// MinSegmentDuration and MaxSegmentDuration.
 	SegmentDuration time.Duration
 
-	// WindowSize is how many segments the playlist advertises and the stream
-	// keeps in memory. Zero selects DefaultWindowSize.
+	// WindowSize is the least number of segments the playlist advertises. It
+	// advertises more while they last less than three target durations together,
+	// which RFC 8216 requires. The stream usually keeps two to four times as much
+	// audio in memory; see Stream.Segment. Zero selects DefaultWindowSize; the
+	// maximum is MaxWindowSize.
 	WindowSize int
 
 	// MaxStallGap is how far the audio may fall behind its timestamps before the
@@ -151,7 +159,8 @@ type Stats struct {
 	// more also shows up in Discontinuities.
 	DriftCorrection time.Duration
 
-	// Failed reports that an encode error has latched the stream unusable.
+	// Failed reports that a Write failed or panicked and latched the stream
+	// unusable. A failure in Close is reported only to its caller.
 	Failed bool
 }
 
@@ -169,11 +178,12 @@ type Stats struct {
 // encode cost is fixed however large the audience grows, while polling is the
 // one path that grows with it.
 //
-// Every field is immutable once stored. segments aliases the slice
+// Every field is immutable once stored. served and listed alias the slice
 // segmentWindow.push has finished with and will never write into again.
 type view struct {
 	playlist        string
-	segments        []Segment
+	served          []Segment
+	listed          []Segment
 	nextSeq         uint64
 	discontinuities uint64
 	lastSegmentPDT  time.Time
@@ -391,7 +401,7 @@ func New(cfg *Config) (*Stream, error) {
 		enc:                enc,
 		frag:               frag,
 		initSeg:            initSeg,
-		segments:           newSegmentWindow(windowSize),
+		segments:           newSegmentWindow(windowSize, segmentDuration),
 		targetSamples:      targetSamples,
 		maxSegmentDuration: segmentDuration,
 		targetDuration:     ceilSeconds(segmentDuration),
@@ -428,11 +438,17 @@ func ceilSeconds(d time.Duration) int {
 	return secs
 }
 
-// closeEncoderAndWrap releases a half-built stream's encoder and wraps the
-// error that made it unusable. Without it a failure between constructing the
-// encoder and returning the Stream would leak whatever the encoder holds.
+// closeEncoderAndWrap releases the encoder and wraps the error that ended its use, if
+// any, together with the one from closing it. New needs it for every failure after
+// the encoder is built, which would otherwise leak whatever the encoder holds.
 func closeEncoderAndWrap(enc FrameEncoder, err error, codecName string) error {
-	if closeErr := enc.Close(); closeErr != nil {
+	closeErr := enc.Close()
+	switch {
+	case err == nil && closeErr == nil:
+		return nil
+	case err == nil:
+		err = closeErr
+	case closeErr != nil:
 		err = fmt.Errorf("%w (also failed to close encoder: %w)", err, closeErr)
 	}
 	return fmt.Errorf("hls: codec %q: %w", codecName, err)
@@ -457,6 +473,8 @@ func (c *Config) validate() error {
 		return validationErr("hls: segment duration %s exceeds the maximum of %s", c.SegmentDuration, MaxSegmentDuration)
 	case c.WindowSize < 0:
 		return validationErr("hls: window size must not be negative, got %d", c.WindowSize)
+	case c.WindowSize > MaxWindowSize:
+		return validationErr("hls: window size %d exceeds the maximum of %d", c.WindowSize, MaxWindowSize)
 	case c.MaxStallGap < 0:
 		return validationErr("hls: max stall gap must not be negative, got %s", c.MaxStallGap)
 	}
@@ -515,7 +533,8 @@ func (s *Stream) audioErr(err error) error {
 // An encode failure latches the stream: the timeline cannot be reconciled with
 // audio that was consumed but never encoded, so every later Write is refused
 // and the caller must tear the stream down rather than continue with a
-// silently shifted timeline.
+// silently shifted timeline. A panic in the codec latches it too, and is passed
+// on to the caller.
 func (s *Stream) Write(pcm []byte, ts time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -532,6 +551,15 @@ func (s *Stream) Write(pcm []byte, ts time.Time) error {
 	case len(pcm)%s.frameBytes != 0:
 		return validationErr("hls: PCM length %d is not a multiple of the %d-byte sample frame", len(pcm), s.frameBytes)
 	}
+
+	// From here on the timeline moves, so a write that does not complete has to
+	// latch the stream. Deferred, so that it covers a panic as well.
+	completed := false
+	defer func() {
+		if !completed {
+			s.failed.Store(true)
+		}
+	}()
 
 	samples := len(pcm) / s.frameBytes
 
@@ -551,9 +579,9 @@ func (s *Stream) Write(pcm []byte, ts time.Time) error {
 	s.lastTimestamp = ts
 
 	if err := s.enc.EncodeInterleaved(pcm, s.emit); err != nil {
-		s.failed.Store(true)
 		return fmt.Errorf("%w: codec %q: %w", ErrFailed, s.codecName, err)
 	}
+	completed = true
 	return nil
 }
 
@@ -622,11 +650,9 @@ func (s *Stream) syncTimeline(ts time.Time, length, driftLimit time.Duration) er
 	if s.pendingSamples > 0 {
 		if err := s.cutSegment(); err != nil {
 			// The container refused the segment, so the timeline cannot be
-			// closed out cleanly. Latch and surface it rather than reporting
-			// the write as successful: a caller that kept feeding would build
-			// every later segment on a timeline whose break was never
+			// closed out cleanly. The error makes Write latch the stream: every
+			// later segment would be built on a timeline whose break was never
 			// published.
-			s.failed.Store(true)
 			return fmt.Errorf("%w: %w", ErrFailed, err)
 		}
 	}
@@ -694,10 +720,10 @@ func (s *Stream) cutSegment() error {
 	}
 	s.segments.push(&Segment{
 		Seq: s.nextSeq,
-		// Capacity clipped to length for the same reason segmentWindow.retained
-		// clips: segBufHint deliberately over-sizes the arena, so an unclipped
-		// slice would let a handler's append write into bytes another handler
-		// is still streaming.
+		// Capacity clipped to length for the same reason segmentWindow.push
+		// allocates the exact length: segBufHint deliberately over-sizes the
+		// arena, so an unclipped slice would let a handler's append write into
+		// bytes another handler is still streaming.
 		Data:             data[:len(data):len(data)],
 		Samples:          s.pendingSamples,
 		Duration:         duration,
@@ -753,7 +779,8 @@ func (s *Stream) cutSegment() error {
 func (s *Stream) publishView(ended bool) {
 	s.view.Store(&view{
 		playlist:        renderPlaylist(s.segments, s.targetDuration, ended),
-		segments:        s.segments.retained(),
+		served:          s.segments.served,
+		listed:          s.segments.listed,
 		nextSeq:         s.nextSeq,
 		discontinuities: s.discontinuities,
 		lastSegmentPDT:  s.lastSegmentPDT,
@@ -764,8 +791,10 @@ func (s *Stream) publishView(ended bool) {
 // segment, and marks the playlist ended so clients stop polling.
 //
 // Closing twice is not an error, so a caller can Close on a deferred cleanup
-// path without tracking whether an earlier error path already did.
-func (s *Stream) Close() error {
+// path without tracking whether an earlier error path already did. A panic in the
+// codec is passed on to the caller, after the encoder is closed and the playlist
+// has ended.
+func (s *Stream) Close() (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -788,24 +817,21 @@ func (s *Stream) Close() error {
 	// polling.
 	defer s.publishView(true)
 
-	// A stream that never got audio has nothing to flush. Its encoder may still
-	// emit priming, which would become a segment with no capture time.
-	var flushErr error
-	if s.started && !s.failed.Load() {
-		flushErr = s.enc.Flush(s.emit)
-		if flushErr == nil && s.pendingSamples > 0 {
-			flushErr = s.cutSegment()
-		}
-	}
+	// Deferred for the same reason: an encoder that panics in Flush must still be
+	// released.
+	defer func() { err = closeEncoderAndWrap(s.enc, err, s.codecName) }()
 
-	closeErr := s.enc.Close()
-	switch {
-	case flushErr != nil && closeErr != nil:
-		return s.audioErr(fmt.Errorf("%w (also failed to close encoder: %w)", flushErr, closeErr))
-	case flushErr != nil:
-		return s.audioErr(flushErr)
-	case closeErr != nil:
-		return s.audioErr(closeErr)
+	// A stream that never got audio has nothing to flush. Its encoder may still
+	// emit priming, which would become a segment with no capture time. A failed
+	// stream must not publish audio its timeline does not cover.
+	if !s.started || s.failed.Load() {
+		return nil
+	}
+	if err := s.enc.Flush(s.emit); err != nil {
+		return err
+	}
+	if s.pendingSamples > 0 {
+		return s.cutSegment()
 	}
 	return nil
 }
@@ -820,11 +846,17 @@ func (s *Stream) InitSegment() []byte {
 	return s.initSeg
 }
 
-// Segment returns the retained media segment with the given sequence number.
-// It reports false once the segment has scrolled out of the window, which is
-// what a client that fell too far behind should see as a 404.
+// Segment returns the media segment with the given sequence number. It reports
+// false before the segment is cut and some time after it left the playlist, which
+// is what a client that fell too far behind should see as a 404.
+//
+// A segment that leaves the playlist stays available for its own duration plus
+// that of the longest playlist that listed it, as RFC 8216 section 6.2.2 requires.
+// The stream reads no clock, so it goes by the audio cut since then. Audio that
+// arrives in one piece longer than SegmentDuration, such as a burst or the backlog
+// after a stall, shortens that time by about the difference.
 func (s *Stream) Segment(seq uint64) (Segment, bool) {
-	return findSegment(s.view.Load().segments, seq)
+	return findSegment(s.view.Load().served, seq)
 }
 
 // Playlist returns the current HLS media playlist.
@@ -843,7 +875,7 @@ func (s *Stream) Playlist() string {
 // handed a one-segment playlist spends a full reload cycle waiting, which is
 // audible as a delayed start.
 func (s *Stream) Ready(n int) bool {
-	return len(s.view.Load().segments) >= n
+	return len(s.view.Load().listed) >= n
 }
 
 // Stats returns a point-in-time view of the stream's health.
@@ -880,7 +912,7 @@ func (s *Stream) PlaylistAndStats() (playlist string, stats Stats) {
 func (s *Stream) statsFrom(v *view) Stats {
 	return Stats{
 		Segments:        v.nextSeq,
-		Retained:        len(v.segments),
+		Retained:        len(v.listed),
 		Discontinuities: v.discontinuities,
 		LastSegmentPDT:  v.lastSegmentPDT,
 		DriftCorrection: time.Duration(s.driftCorrection.Load()),

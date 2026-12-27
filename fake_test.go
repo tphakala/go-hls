@@ -32,6 +32,11 @@ const (
 var (
 	errFakeEncoder = errors.New("fake encoder failure")
 	errFakeClose   = errors.New("fake encoder close failure")
+
+	// errFakeClosedTwice is returned by the second Close of a fake encoder, so
+	// that every test expecting a clean Close also checks that the stream closes
+	// its encoder only once.
+	errFakeClosedTwice = errors.New("fake encoder closed twice")
 )
 
 // fakeEncoder emits deterministic access units without coding any audio.
@@ -84,6 +89,10 @@ type fakeEncoder struct {
 	flushErr error
 	closeErr error
 
+	// panics makes the encoder panic with the error that failAfter or flushErr
+	// would make it return.
+	panics bool
+
 	// stamp is the byte written into every sample of the next access unit,
 	// recorded per unit so a test can check the muxer preserved each one
 	// rather than aliasing the reused scratch buffer.
@@ -99,7 +108,7 @@ type fakeEncoder struct {
 // test can tell units apart.
 func (f *fakeEncoder) emitOne(samples int, emit EmitFunc) error {
 	if f.failAfter > 0 && f.emitted >= f.failAfter {
-		return errFakeEncoder
+		return f.fail(errFakeEncoder)
 	}
 	size := samples * fakeAUBytesPerSample
 	if cap(f.scratch) < size {
@@ -116,6 +125,14 @@ func (f *fakeEncoder) emitOne(samples int, emit EmitFunc) error {
 	f.stamps = append(f.stamps, stamp)
 	f.emitted++
 	return emit(f.scratch, samples)
+}
+
+// fail returns err, or panics with it if the encoder is configured to.
+func (f *fakeEncoder) fail(err error) error {
+	if f.panics {
+		panic(err)
+	}
+	return err
 }
 
 func (f *fakeEncoder) EncodeInterleaved(pcm []byte, emit EmitFunc) error {
@@ -135,7 +152,7 @@ func (f *fakeEncoder) EncodeInterleaved(pcm []byte, emit EmitFunc) error {
 
 func (f *fakeEncoder) Flush(emit EmitFunc) error {
 	if f.flushErr != nil {
-		return f.flushErr
+		return f.fail(f.flushErr)
 	}
 	if f.tailSamples <= 0 {
 		return nil
@@ -176,6 +193,9 @@ func fakeFLACStreamInfo(sampleRate, channels int) []byte {
 func (f *fakeEncoder) Delay() int { return f.delay }
 
 func (f *fakeEncoder) Close() error {
+	if f.closed {
+		return errFakeClosedTwice
+	}
 	f.closed = true
 	return f.closeErr
 }
@@ -192,6 +212,10 @@ type fakeCodecOptions struct {
 	// flushErr and closeErr make the encoder's teardown fail.
 	flushErr error
 	closeErr error
+
+	// panics makes the encoder panic where failAfter or flushErr would make it
+	// return an error.
+	panics bool
 
 	// encoderErr makes construction of the encoder fail; writerErr makes the
 	// container configuration fail after the encoder already exists.
@@ -247,6 +271,7 @@ func newFakeCodec(opts *fakeCodecOptions) Codec {
 				flushHook:   opts.flushHook,
 				flushErr:    opts.flushErr,
 				closeErr:    opts.closeErr,
+				panics:      opts.panics,
 			}
 			if opts.captured != nil {
 				*opts.captured = enc

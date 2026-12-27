@@ -38,8 +38,8 @@ func requireFFmpeg(t *testing.T) {
 	}
 }
 
-// writeHLSDir writes a finished stream's init segment, every retained media
-// segment, and the playlist into a fresh temp directory, using exactly the
+// writeHLSDir writes a finished stream's init segment, every media segment still
+// available, and the playlist into a fresh temp directory, using exactly the
 // filenames the playlist advertises, and returns the playlist path. Call it
 // after Close, so the playlist carries EXT-X-ENDLIST and ffmpeg treats the
 // directory as a complete VOD presentation it can decode start to finish.
@@ -49,19 +49,19 @@ func writeHLSDir(t *testing.T, s *hls.Stream) (playlistPath string) {
 
 	require.NoError(t, os.WriteFile(filepath.Join(dir, hls.InitSegmentName), s.InitSegment(), 0o600))
 
-	// Every sequence number ever cut that is still retained. After Close the
-	// window holds the tail of the stream; a short test keeps everything.
+	// Every segment ever cut that the stream still serves. That is more than the
+	// playlist lists once some have left it; a short test keeps everything.
 	stats := s.Stats()
 	wrote := 0
 	for seq := uint64(0); seq < stats.Segments; seq++ {
 		seg, ok := s.Segment(seq)
 		if !ok {
-			continue // evicted from the window
+			continue // already dropped
 		}
 		require.NoError(t, os.WriteFile(filepath.Join(dir, hls.SegmentName(seq)), seg.Data, 0o600))
 		wrote++
 	}
-	require.Positive(t, wrote, "no retained segments to serve")
+	require.Positive(t, wrote, "no segments to serve")
 
 	playlistPath = filepath.Join(dir, "live.m3u8")
 	require.NoError(t, os.WriteFile(playlistPath, []byte(s.Playlist()), 0o600))
@@ -437,18 +437,18 @@ func TestInteropStallDiscontinuityResumeDecodes(t *testing.T) {
 }
 
 // TestInteropWindowEvictionDecodes exercises the sliding window against a real
-// demuxer: a stream long enough to overflow the window drops its oldest
-// segments, so the playlist advertises EXT-X-MEDIA-SEQUENCE above zero and the
-// retained segments are a tail slice of the source. ffmpeg must still decode
+// demuxer: in a stream long enough to overflow the window the oldest segments
+// leave the playlist, so it advertises EXT-X-MEDIA-SEQUENCE above zero and the
+// listed segments are a tail slice of the source. ffmpeg must still decode
 // that partial presentation, and it must be the correct contiguous stretch of
 // the source with nothing dropped inside it.
 func TestInteropWindowEvictionDecodes(t *testing.T) {
 	t.Parallel()
 	requireFFmpeg(t)
 
-	// A two-segment window so a modest stream overflows it: eight seconds at
-	// two-second segments is four segments, evicting the oldest two.
-	const windowSize = 2
+	// The smallest window, so a modest stream overflows it: the playlist then lists
+	// three target durations, which is less than the twelve seconds written.
+	const windowSize = 1
 	s, err := hls.New(&hls.Config{
 		Codec:       AACLC(),
 		SampleRate:  testRate,
@@ -458,38 +458,33 @@ func TestInteropWindowEvictionDecodes(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	src, _ := feedChirp(t, s, sampleTime(0), 8, 1, 300, 8000)
+	src, _ := feedChirp(t, s, sampleTime(0), 12, 1, 300, 8000)
 	require.NoError(t, s.Close())
 
 	stats := s.Stats()
-	require.Greater(t, stats.Segments, uint64(windowSize), "not enough segments to force eviction")
-	require.Equal(t, windowSize, stats.Retained, "the window must cap at its size")
+	oldest := stats.Segments - uint64(stats.Retained) //nolint:gosec // a segment count
+	require.Positive(t, oldest, "not enough segments for any to leave the playlist")
 
 	playlist := writeHLSDir(t, s)
 	body, err := os.ReadFile(playlist)
 	require.NoError(t, err)
-	assert.Regexp(t, `(?m)^#EXT-X-MEDIA-SEQUENCE:[1-9][0-9]*$`, string(body), "media sequence must be present and nonzero after eviction")
+	assert.Regexp(t, `(?m)^#EXT-X-MEDIA-SEQUENCE:[1-9][0-9]*$`, string(body), "media sequence must be present and nonzero")
 
-	// The oldest retained segment starts partway into the source; its PDT gives
+	// The oldest listed segment starts partway into the source; its PDT gives
 	// the exact sample offset. The decoded window should then be that tail of
 	// the source, aligned near lag zero, so a short leading slice with a small
 	// lag search confirms the offset math and that no unit was dropped at the
 	// window's front.
-	var first hls.Segment
-	for seq := uint64(0); seq < stats.Segments; seq++ {
-		if seg, ok := s.Segment(seq); ok {
-			first = seg
-			break
-		}
-	}
+	first, ok := s.Segment(oldest)
+	require.True(t, ok, "a listed segment must be available")
 	offset := int(math.Round(first.PDT.Sub(sampleTime(0)).Seconds() * float64(testRate)))
-	require.Positive(t, offset, "the oldest retained segment should not be the first one cut")
+	require.Positive(t, offset, "the oldest listed segment should not be the first one cut")
 
 	srcTail := deinterleaveCh0(src, 1)[offset:]
 	decF := deinterleaveCh0(decodePCM(t, playlist, 1), 1)
 	require.Greater(t, len(decF), 2*testRate, "decoded window is unexpectedly short")
 	corr, lag := bestCorrelation(decF[:2*testRate], srcTail, interopMaxLag)
-	assert.Greater(t, corr, 0.95, "the retained window is not the matching tail of the source (corr %.3f at lag %d)", corr, lag)
+	assert.Greater(t, corr, 0.95, "the listed window is not the matching tail of the source (corr %.3f at lag %d)", corr, lag)
 }
 
 // abs is a small integer helper for the lag checks.
