@@ -486,9 +486,9 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// validationErr builds a caller-error with this package's message prefix, so
-// the many validate arms stay readable. Errors built here never latch the
-// stream; the caller's input was rejected before it changed anything.
+// validationErr builds an error with this package's message prefix, so the many
+// validate arms stay readable. One about Config or the arguments of Write never
+// latches the stream; the caller's input was rejected before it changed anything.
 func validationErr(format string, args ...any) error {
 	return fmt.Errorf(format, args...)
 }
@@ -805,7 +805,9 @@ func (s *Stream) publishView(ended bool) {
 }
 
 // Close drains the encoder, publishes whatever audio remains as a final
-// segment, and marks the playlist ended so clients stop polling.
+// segment, and marks the playlist ended so clients stop polling. Once the stream
+// has failed, it publishes no more audio. If draining the encoder or cutting the
+// last segment fails, it returns the error and the audio not yet published is lost.
 //
 // Closing twice is not an error, so a caller can Close on a deferred cleanup
 // path without tracking whether an earlier error path already did. A panic in the
