@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,7 +65,6 @@ func TestServesInitSegment(t *testing.T) {
 	rec := do(h, http.MethodGet, "/"+hls.InitSegmentName)
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "video/mp4", rec.Header().Get("Content-Type"))
-	assert.Equal(t, "public, max-age=31536000, immutable", rec.Header().Get("Cache-Control"))
 	assert.Equal(t, s.InitSegment(), rec.Body.Bytes())
 }
 
@@ -81,6 +81,79 @@ func TestServesMediaSegment(t *testing.T) {
 	assert.Equal(t, seg.Data, rec.Body.Bytes())
 }
 
+// doIfNoneMatch is do for a cache that asks whether its copy is still good.
+func doIfNoneMatch(h http.Handler, method, path string, etags ...string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, http.NoBody)
+	for _, etag := range etags {
+		req.Header.Add("If-None-Match", etag)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// Every stream numbers its segments from zero, so the one that replaces it,
+// after a restart or a failure, serves other audio under the same URLs.
+func TestNextStreamIsNotServedFromCache(t *testing.T) {
+	t.Parallel()
+	before := hlshttp.NewHandler(newLiveStream(t))
+	after := hlshttp.NewHandler(newLiveStream(t))
+
+	for _, path := range []string{"/" + hls.InitSegmentName, "/" + hls.SegmentName(0)} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			cached := do(before, http.MethodGet, path)
+			require.Equal(t, http.StatusOK, cached.Code)
+			assert.Equal(t, "no-cache", cached.Header().Get("Cache-Control"), "a cache must ask before every reuse")
+			etag := cached.Header().Get("ETag")
+			require.Regexp(t, `^"[!#-~]+"$`, etag)
+
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				same := doIfNoneMatch(before, method, path, etag)
+				assert.Equal(t, http.StatusNotModified, same.Code, "%s from the same stream", method)
+				assert.Zero(t, same.Body.Len())
+				assert.Equal(t, etag, same.Header().Get("ETag"))
+				assert.Equal(t, "no-cache", same.Header().Get("Cache-Control"))
+
+				next := doIfNoneMatch(after, method, path, etag)
+				assert.Equal(t, http.StatusOK, next.Code, "%s from the next stream", method)
+				assert.NotEqual(t, etag, next.Header().Get("ETag"))
+			}
+		})
+	}
+}
+
+func TestIfNoneMatch(t *testing.T) {
+	t.Parallel()
+	h := hlshttp.NewHandler(newLiveStream(t))
+	path := "/" + hls.SegmentName(0)
+	etag := do(h, http.MethodGet, path).Header().Get("ETag")
+	require.NotEmpty(t, etag)
+
+	for _, tc := range []struct {
+		name  string
+		etags []string
+		want  int
+	}{
+		{"weakened by a proxy", []string{"W/" + etag}, http.StatusNotModified},
+		{"last of a list", []string{`"other", ` + etag}, http.StatusNotModified},
+		{"second header line", []string{`"other"`, etag}, http.StatusNotModified},
+		{"any", []string{"*"}, http.StatusNotModified},
+		{"another tag", []string{`"other"`}, http.StatusOK},
+		{"without its quotes", []string{strings.Trim(etag, `"`)}, http.StatusOK},
+		{"empty", []string{""}, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, doIfNoneMatch(h, http.MethodGet, path, tc.etags...).Code)
+		})
+	}
+
+	// Only a response that would be a 200 may become a 304.
+	assert.Equal(t, http.StatusNotFound, doIfNoneMatch(h, http.MethodGet, "/"+hls.SegmentName(999999), "*").Code)
+	assert.Equal(t, http.StatusOK, doIfNoneMatch(h, http.MethodGet, "/"+hlshttp.PlaylistName, "*").Code)
+}
+
 func TestUnknownPathsAre404(t *testing.T) {
 	t.Parallel()
 	s := newLiveStream(t)
@@ -95,6 +168,8 @@ func TestUnknownPathsAre404(t *testing.T) {
 	} {
 		rec := do(h, http.MethodGet, path)
 		assert.Equal(t, http.StatusNotFound, rec.Code, "path %q", path)
+		// A 404 may be cached by default, and the segment can exist a moment later.
+		assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"), "path %q", path)
 	}
 }
 
