@@ -193,13 +193,7 @@ func forEachCut(t *testing.T, start func(t *testing.T, s *Stream) (onCut func(*v
 	for _, src := range windowSources {
 		t.Run(src.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := src.config
-			cfg.Codec = newFakeCodec(&fakeCodecOptions{frameSizes: []int{src.frameSamples}})
-			cfg.SampleRate, cfg.Channels = testRate, testChannels
-			s, err := New(&cfg)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = s.Close() })
-
+			s := newTestStreamWithConfig(t, &fakeCodecOptions{frameSizes: []int{src.frameSamples}}, src.config)
 			onCut := start(t, s)
 			at, cuts := testEpoch, uint64(0)
 			src.feed(func(samples int, lost time.Duration) {

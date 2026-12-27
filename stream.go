@@ -650,10 +650,9 @@ func (s *Stream) syncTimeline(ts time.Time, length, driftLimit time.Duration) er
 	if s.pendingSamples > 0 {
 		if err := s.cutSegment(); err != nil {
 			// The container refused the segment, so the timeline cannot be
-			// closed out cleanly. Surface it, which latches the stream, rather
-			// than reporting the write as successful: a caller that kept feeding
-			// would build every later segment on a timeline whose break was
-			// never published.
+			// closed out cleanly. The error makes Write latch the stream: every
+			// later segment would be built on a timeline whose break was never
+			// published.
 			return fmt.Errorf("%w: %w", ErrFailed, err)
 		}
 	}
@@ -722,9 +721,9 @@ func (s *Stream) cutSegment() error {
 	s.segments.push(&Segment{
 		Seq: s.nextSeq,
 		// Capacity clipped to length for the same reason segmentWindow.push
-		// allocates the exact length: segBufHint deliberately over-sizes the arena, so an unclipped
-		// slice would let a handler's append write into bytes another handler
-		// is still streaming.
+		// allocates the exact length: segBufHint deliberately over-sizes the
+		// arena, so an unclipped slice would let a handler's append write into
+		// bytes another handler is still streaming.
 		Data:             data[:len(data):len(data)],
 		Samples:          s.pendingSamples,
 		Duration:         duration,

@@ -137,13 +137,11 @@ type segmentWindow struct {
 // newSegmentWindow returns a window whose playlist lists at least size segments
 // of at most segmentDuration each.
 //
-// RFC 8216 section 6.2.2 keeps a segment available after it leaves the playlist,
-// for its own duration plus that of the longest playlist that listed it. The
-// longest one possible is size full segments, or three target durations and the
-// segment that crosses that limit. When a segment leaves, at most that much audio
-// follows it, and it stays for that much again and its own duration. The second
-// segmentDuration is slack for audio that arrives in pieces, since the window goes
-// by the audio and not by a clock.
+// servedDuration is what keeps the promise of Stream.Segment. The longest playlist
+// possible is size full segments, or three target durations and the segment that
+// crosses that limit. When a segment leaves it, at most that much audio follows, and
+// the segment has to stay for that much again and its own duration. The second
+// segmentDuration is slack for audio that arrives in pieces.
 func newSegmentWindow(size int, segmentDuration time.Duration) *segmentWindow {
 	minDuration := minPlaylistTargets * time.Duration(ceilSeconds(segmentDuration)) * time.Second
 	longest := max(time.Duration(size)*segmentDuration, minDuration+segmentDuration)

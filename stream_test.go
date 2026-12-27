@@ -47,13 +47,16 @@ func newTestStream(t *testing.T, opts *fakeCodecOptions) *Stream {
 // TestPlaylistSnapshotNeverGoesStale exists to forbid.
 func newTestStreamWithWindow(t *testing.T, opts *fakeCodecOptions, windowSize int) *Stream {
 	t.Helper()
-	s, err := New(&Config{
-		Codec:       newFakeCodec(opts),
-		SampleRate:  testRate,
-		Channels:    testChannels,
-		BitrateKbps: testBitrate,
-		WindowSize:  windowSize,
-	})
+	return newTestStreamWithConfig(t, opts, Config{BitrateKbps: testBitrate, WindowSize: windowSize})
+}
+
+// newTestStreamWithConfig builds a stream from cfg over a fake codec, at the
+// test rate and channel count.
+func newTestStreamWithConfig(t *testing.T, opts *fakeCodecOptions, cfg Config) *Stream {
+	t.Helper()
+	cfg.Codec = newFakeCodec(opts)
+	cfg.SampleRate, cfg.Channels = testRate, testChannels
+	s, err := New(&cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 	return s
@@ -484,14 +487,8 @@ func TestAccessUnitsAreCopiedNotAliased(t *testing.T) {
 func TestConcurrentWriteAndServe(t *testing.T) {
 	t.Parallel()
 
-	s, err := New(&Config{
-		Codec:           newFakeCodec(&fakeCodecOptions{frameSizes: []int{aacFrame}}),
-		SampleRate:      testRate,
-		Channels:        testChannels,
-		SegmentDuration: MinSegmentDuration,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = s.Close() })
+	s := newTestStreamWithConfig(t, &fakeCodecOptions{frameSizes: []int{aacFrame}},
+		Config{SegmentDuration: MinSegmentDuration})
 
 	var wg sync.WaitGroup
 	const chunks = 200

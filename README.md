@@ -141,7 +141,8 @@ idempotent and safe on every path.
 target durations (and at least six segments by default). A segment that leaves it
 stays available for a while, so that a slow client can still fetch it, and is then
 dropped; memory use is constant no matter how long the stream runs. At the default
-2-second segments and 96 kbps, a stream holds about 370 kB.
+2-second segments and 96 kbps, a stream holds about 370 kB of
+segments.
 
 ## Limits
 
