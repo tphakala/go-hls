@@ -100,7 +100,9 @@ func TestNextStreamIsNotServedFromCache(t *testing.T) {
 			require.Equal(t, http.StatusOK, cached.Code)
 			assert.Equal(t, "no-cache", cached.Header().Get("Cache-Control"), "a cache must ask before every reuse")
 			etag := cached.Header().Get("ETag")
-			require.Regexp(t, `^"[!#-~]+"$`, etag)
+			// 22 characters can hold 128 random bits. A counter is shorter, and it
+			// would repeat the old stream's tag after a restart.
+			require.Regexp(t, `^"[!#-~]{22,}"$`, etag)
 
 			for _, method := range []string{http.MethodGet, http.MethodHead} {
 				same := do(before, method, path, etag)

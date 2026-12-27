@@ -50,7 +50,8 @@ type handler struct {
 
 	// etag is the entity tag of the init segment and of every media segment.
 	// One value is enough, because a tag is only compared with others from the
-	// same URL, and there it has to tell one stream from the next.
+	// same URL, and there it has to tell one stream from the next. It is random
+	// because a counter would repeat after a restart.
 	etag string
 }
 
