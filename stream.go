@@ -767,8 +767,8 @@ func (s *Stream) cutSegment() error {
 	s.pendingBreak = false
 
 	// The next segment starts where this one ended, plus the drift corrected
-	// since the last cut. What exceeds the limit waits for the next cuts: after a
-	// backlog it can be more than this segment is long, and PDT would step back.
+	// since the last cut. What exceeds the limit waits for the next cuts; see
+	// publishedDriftDivisor.
 	driftLimit := min(duration/publishedDriftDivisor, maxPublishedDrift)
 	drift := min(max(s.pendingDrift, -driftLimit), driftLimit)
 	s.pendingDrift -= drift

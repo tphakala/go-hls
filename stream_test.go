@@ -1548,19 +1548,29 @@ func TestDriftCorrectionIsSpreadOverSegments(t *testing.T) {
 				assert.Equal(t, prev.PDT.Add(prev.Duration+step), seg.PDT, "segment %d", seg.Seq)
 				pending -= step
 			}
-
-			// What is still pending belongs to the old timeline, not to the next one.
-			require.Equal(t, tt.offset < 0, s.pendingDrift != 0)
-			resume := testEpoch.Add(time.Hour)
-			writeSamples(t, s, int(3*tt.segment*testRate/time.Second), resume)
-			segs = s.segments.listed
-			i := slices.IndexFunc(segs, func(seg Segment) bool { return seg.Discontinuity })
-			require.Positive(t, i)
-			require.Less(t, i+1, len(segs))
-			assert.Equal(t, resume, segs[i].PDT)
-			assert.Equal(t, resume.Add(segs[i].Duration), segs[i+1].PDT)
 		})
 	}
+}
+
+// TestPendingCorrectionEndsWithTheTimeline: what is still to be corrected when the
+// timeline breaks must not move the published times after the break.
+func TestPendingCorrectionEndsWithTheTimeline(t *testing.T) {
+	t.Parallel()
+
+	s := newTestStreamWithWindow(t, &fakeCodecOptions{}, testWideWindow)
+	writeSamples(t, s, aacFrame, testEpoch)
+	writeSamples(t, s, testRate*30, sampleTime(aacFrame).Add(-5*time.Second))
+	require.Zero(t, s.Stats().Discontinuities)
+	require.NotZero(t, s.pendingDrift)
+
+	resume := testEpoch.Add(time.Hour)
+	writeSamples(t, s, testRate*5, resume)
+	segs := s.segments.listed
+	i := slices.IndexFunc(segs, func(seg Segment) bool { return seg.Discontinuity })
+	require.Positive(t, i)
+	require.Less(t, i+1, len(segs))
+	assert.Equal(t, resume, segs[i].PDT)
+	assert.Equal(t, resume.Add(segs[i].Duration), segs[i+1].PDT)
 }
 
 // TestPublishedTimesRecoverFromABacklog: the published times are ahead by the
@@ -1590,12 +1600,8 @@ func TestPublishedTimesRecoverFromABacklog(t *testing.T) {
 // lastSegment returns the newest segment and where in the audio it starts. The
 // playlist must still list every segment.
 func lastSegment(s *Stream) (seg Segment, at time.Duration) {
-	samples := 0
-	for _, seg = range s.segments.listed {
-		at = sampleTime(samples).Sub(testEpoch)
-		samples += seg.Samples
-	}
-	return seg, at
+	before := s.segments.listed[:len(s.segments.listed)-1]
+	return s.segments.listed[len(before)], totalDuration(before)
 }
 
 // TestTimelineIgnoresMonotonicClock: Sub compares monotonic readings when both
