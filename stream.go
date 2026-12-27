@@ -272,10 +272,10 @@ type Stream struct {
 	// arrives is how a source stall is detected.
 	nextSampleTime time.Time
 
-	// lastTimestamp is the timestamp of the previous write, and followedTime is
-	// nextSampleTime as it would be if early audio were followed at once, so
-	// without the lead of earlier writes. They tell a clock that was set back
-	// from audio that arrives early.
+	// lastTimestamp is the timestamp of the previous write. followedTime is a
+	// second projection of the next one, without the lead of earlier writes: it
+	// follows early audio at once, and a stall that a lead hides as well.
+	// Together they tell a clock that was set back from audio that arrives early.
 	lastTimestamp time.Time
 	followedTime  time.Time
 
@@ -504,9 +504,10 @@ func (s *Stream) audioErr(err error) error {
 //
 // Only the wall clock reading of ts is used, so setting the system clock forward
 // looks like a stall. Setting it back by more than MaxStallGap declares a
-// discontinuity too, if ts then goes back by more than the write is long. A step
-// that is smaller, or that the time since the previous write hides in part, can
-// go undeclared.
+// discontinuity too, if ts then goes back by more than the write is long and the
+// audio was not late. Late audio hides as much of the step as it is late: by the
+// time since the previous write, the interval between bursts, or a loss that was
+// absorbed as drift.
 //
 // An encode failure latches the stream: the timeline cannot be reconciled with
 // audio that was consumed but never encoded, so every later Write is refused
@@ -576,12 +577,20 @@ func (s *Stream) syncTimeline(ts time.Time, length, driftLimit time.Duration) er
 	// timestamps that go back. They also do when a source subtracts the length
 	// of each write from its arrival, by less than that length, and when it splits
 	// packets that arrive together into shorter writes, by less than a packet. So
-	// the timestamps or the audio must be off by more than MaxStallGap as well.
-	// gap is no help for that: after a burst nextSampleTime leads the timestamps,
-	// and any small step back would look large.
-	back := ts.Sub(s.lastTimestamp)
+	// the audio must be early by more than MaxStallGap as well. gap is no help for
+	// that: after a burst nextSampleTime leads the timestamps, and any small step
+	// back would look large.
 	followedGap := ts.Sub(s.followedTime)
-	setBack := back < -length && min(back, followedGap) < -s.maxStallGap
+	setBack := followedGap < -s.maxStallGap && ts.Sub(s.lastTimestamp) < -length
+
+	// followedTime goes by its own gap only. It is not re-anchored when the
+	// timeline breaks, because the late timestamp of a hiccup would become the
+	// point that the next one is measured from.
+	if followedGap < 0 || followedGap > s.maxStallGap {
+		s.followedTime = ts
+	} else {
+		s.followedTime = s.followedTime.Add(min(followedGap, driftLimit))
+	}
 
 	if gap <= s.maxStallGap && !setBack {
 		// No break: pull the projection toward the observed time so a steady
@@ -599,13 +608,6 @@ func (s *Stream) syncTimeline(ts time.Time, length, driftLimit time.Duration) er
 		s.nextSampleTime = s.nextSampleTime.Add(correction)
 		s.pendingDrift += correction
 		s.driftCorrection.Add(int64(correction))
-
-		// Late audio counts as drift here as well. Only a stall, which the lead of
-		// a burst may cover, is followed at once.
-		if followedGap <= s.maxStallGap {
-			followedGap = min(followedGap, driftLimit)
-		}
-		s.followedTime = s.followedTime.Add(followedGap)
 		return nil
 	}
 
@@ -629,7 +631,6 @@ func (s *Stream) syncTimeline(ts time.Time, length, driftLimit time.Duration) er
 	s.pendingBreak = s.nextSeq > 0
 	s.segPDT = ts
 	s.nextSampleTime = ts
-	s.followedTime = ts
 	s.pendingDrift = 0
 	return nil
 }

@@ -1261,7 +1261,7 @@ func TestBurstsAreNotStalls(t *testing.T) {
 			writeArrivals(t, s, interval, 126*time.Second, step, arrival)
 			assert.Equal(t, uint64(1), s.Stats().Discontinuities, "six lost seconds must be declared")
 
-			clock = -s.maxStallGap - time.Millisecond
+			clock = -2 * s.maxStallGap
 			writeArrivals(t, s, interval, step, step+20*time.Second, arrival)
 			assert.Equal(t, uint64(2), s.Stats().Discontinuities, "a clock that is set back must be declared")
 		})
@@ -1301,37 +1301,73 @@ func TestBackdatedWritesAreNotAClockStep(t *testing.T) {
 
 // TestClockSetBackAfterAHiddenLossIsDeclared: a loss that the lead of a backlog
 // covers leaves the timestamps ahead of the audio. A step of the clock has to be
-// measured from where they are now, and from a later break as well.
+// measured from where they are now.
 func TestClockSetBackAfterAHiddenLossIsDeclared(t *testing.T) {
 	t.Parallel()
 
-	for name, secondLoss := range map[string]time.Duration{
-		"while the loss is hidden": 0,
-		"after another loss":       700 * time.Millisecond,
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+	const interval = 100 * time.Millisecond
+	s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+	resumed := writeBacklogAndHiddenLoss(t, s, interval)
 
-			const interval = 100 * time.Millisecond
-			writeArrivals(t, s, interval, 0, 3*time.Second, live)
-			writeArrivals(t, s, interval, 3*time.Second, 9*time.Second, func(time.Duration) time.Duration { return 9 * time.Second })
-			writeArrivals(t, s, interval, 10500*time.Millisecond, 12500*time.Millisecond, live)
-			require.Equal(t, uint64(1), s.Stats().Discontinuities, "the lead must cover a loss of 1.5 s")
+	writeArrivals(t, s, interval, resumed, resumed+2*time.Second, func(at time.Duration) time.Duration {
+		return at - 1050*time.Millisecond
+	})
+	assert.Equal(t, uint64(2), s.Stats().Discontinuities)
+}
 
-			resumed := 12500*time.Millisecond + secondLoss
-			writeArrivals(t, s, interval, resumed, resumed+2*time.Second, live)
-			before := s.Stats().Discontinuities
-			if secondLoss > 0 {
-				require.Equal(t, uint64(2), before, "the second loss is no longer covered")
-			}
+// TestHiccupAfterAHiddenLossIsNotAClockStep: the hiccup breaks the timeline,
+// because the hidden loss left the audio behind already. Its late timestamp must
+// not become the point that the next one is measured from.
+func TestHiccupAfterAHiddenLossIsNotAClockStep(t *testing.T) {
+	t.Parallel()
 
-			writeArrivals(t, s, interval, resumed+2*time.Second, resumed+4*time.Second, func(at time.Duration) time.Duration {
-				return at - 1050*time.Millisecond
-			})
-			assert.Equal(t, before+1, s.Stats().Discontinuities)
-		})
-	}
+	const interval = 100 * time.Millisecond
+	s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+	resumed := writeBacklogAndHiddenLoss(t, s, interval)
+
+	offsets := []time.Duration{900 * time.Millisecond, -150 * time.Millisecond}
+	writeArrivals(t, s, interval, resumed, resumed+4*time.Second, func(at time.Duration) time.Duration {
+		if i := int((at - resumed) / interval); i < len(offsets) {
+			return at + offsets[i]
+		}
+		return at
+	})
+	assert.Equal(t, uint64(2), s.Stats().Discontinuities)
+}
+
+// writeBacklogAndHiddenLoss feeds a stall whose backlog arrives at once, and then
+// a loss of 1.5 s that the lead of the backlog hides. It returns where the audio
+// goes on.
+func writeBacklogAndHiddenLoss(t *testing.T, s *Stream, interval time.Duration) time.Duration {
+	t.Helper()
+	const resumed = 12500 * time.Millisecond
+	writeArrivals(t, s, interval, 0, 3*time.Second, live)
+	writeArrivals(t, s, interval, 3*time.Second, 9*time.Second, func(time.Duration) time.Duration { return 9 * time.Second })
+	writeArrivals(t, s, interval, 10500*time.Millisecond, resumed, live)
+	require.Equal(t, uint64(1), s.Stats().Discontinuities, "the lead must cover a loss of 1.5 s")
+	return resumed
+}
+
+// TestWrongTimestampInLatePacketsIsAbsorbed: a source that splits packets into
+// shorter writes goes back by almost a packet when two arrive together. A wrong
+// timestamp adds to that without being a step of the clock.
+func TestWrongTimestampInLatePacketsIsAbsorbed(t *testing.T) {
+	t.Parallel()
+
+	s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
+
+	const interval, packet = 20 * time.Millisecond, 500 * time.Millisecond
+	start := 3 * time.Second
+	writeArrivals(t, s, interval, 0, start, live)
+	// The first packet is late by its own length, so it arrives with the second.
+	writeArrivals(t, s, interval, start, start+packet, func(at time.Duration) time.Duration { return at + packet })
+	writeArrivals(t, s, interval, start+packet, 9*time.Second, func(at time.Duration) time.Duration {
+		if at == start+packet {
+			return at - 600*time.Millisecond
+		}
+		return at
+	})
+	assert.Zero(t, s.Stats().Discontinuities)
 }
 
 // TestWrongTimestampAfterAHiccupIsAbsorbed: when the audio of a short hiccup
