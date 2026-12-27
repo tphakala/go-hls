@@ -85,13 +85,20 @@ const (
 	// most 5% of the segment, and by no more than 250 ms. With two-second segments
 	// that makes up for five seconds in under two minutes.
 	//
-	// The limit can be this wide because maxDriftDivisor already keeps jitter of up
-	// to MaxStallGap out of the corrections. It is there because a correction
-	// backwards makes the time ranges of two segments overlap. The share starts
-	// every segment later than the one before it, however short that is. The
-	// absolute limit keeps the overlap of long segments well under a second, where
-	// the revision of RFC 8216 draws the line (draft-pantos-hls-rfc8216bis section
-	// 6.2.1).
+	// The limit can be this wide because the corrections are already limited:
+	// only the part of a lead above MaxStallGap enters them at once, the rest
+	// at a thousandth. It is there because a correction backwards makes the
+	// time ranges of two segments overlap. Between two breaks, the share starts
+	// every segment later than the one before it, and the absolute limit keeps
+	// the overlap well under a second, which the revision of RFC 8216 allows
+	// (draft-pantos-hls-rfc8216bis section 6.2.1).
+	//
+	// That section also requires a segment to end after the one before it. One
+	// that is shorter than the overlap, usually because a break or Close cut
+	// it, does not; that is accepted, since the two places where a time can
+	// then be found differ by no more than the overlap. A break anchors the new
+	// timeline to the timestamp whatever is left of a lead, so its first
+	// segment can start before the end of the last one.
 	publishedDriftDivisor = 20
 	maxPublishedDrift     = 250 * time.Millisecond
 )
@@ -541,7 +548,11 @@ func (s *Stream) audioErr(err error) error {
 // for as long as the source sends in bursts. They recover by up to 5% of each
 // segment, but no more than 250 ms, until they are MaxStallGap ahead. The rest
 // fades with the lead of the audio, so a source whose clock is more than a
-// thousandth fast keeps them ahead by MaxStallGap or more.
+// thousandth fast keeps them ahead by about MaxStallGap, and one that is fast
+// by more than they recover per segment moves them ahead without limit. As long
+// as no discontinuity is declared, they can also be behind, by up to
+// MaxStallGap, after a loss or a timestamp that was too early. That fades as
+// drift.
 //
 // Only the wall clock reading of ts is used, so setting the system clock forward
 // looks like a stall. Setting it back by more than MaxStallGap declares a
