@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -732,9 +733,9 @@ func TestStereoFrameSizing(t *testing.T) {
 
 // TestInputClockCarryIsExact covers the second sample clock. Every chunk here
 // has a sample count whose nanosecond conversion leaves a remainder at 48 kHz,
-// so naive truncation accumulates. Without the carry the projected timeline
-// falls behind the real one and eventually declares a stall on a healthy
-// source; a suite whose chunk sizes all divide evenly never notices.
+// so without the carry every projection comes out a little early. The drift
+// correction makes up for it on the next write, so only its total shows the
+// error; a suite whose chunk sizes all divide evenly never notices.
 func TestInputClockCarryIsExact(t *testing.T) {
 	t.Parallel()
 
@@ -749,11 +750,12 @@ func TestInputClockCarryIsExact(t *testing.T) {
 	}
 
 	// The projection must land exactly on the sample after the last one
-	// written. Truncation would leave it short by hundreds of microseconds
-	// over this many chunks.
+	// written, with no help from the drift correction: that follows the
+	// timestamps, so it would hide a truncated projection.
 	want := testEpoch.Add(time.Duration(chunk) * chunks * time.Second / testRate)
 	assert.Equal(t, want, s.nextSampleTime,
 		"the input clock must project the exact sample time, with no accumulated truncation")
+	assert.Zero(t, s.Stats().DriftCorrection, "an exact projection needs no correction")
 
 	for _, seg := range s.segments.retained() {
 		assert.False(t, seg.Discontinuity,
@@ -871,6 +873,7 @@ func TestCloseReportsFlushAndEncoderErrors(t *testing.T) {
 	t.Run("flush error", func(t *testing.T) {
 		t.Parallel()
 		s := newTestStream(t, &fakeCodecOptions{flushErr: errFakeEncoder})
+		writeSamples(t, s, aacFrame, testEpoch)
 		require.ErrorIs(t, s.Close(), errFakeEncoder)
 	})
 
@@ -886,6 +889,7 @@ func TestCloseReportsFlushAndEncoderErrors(t *testing.T) {
 		// a pooled or cgo-backed encoder failing to release is exactly the
 		// leak this reports.
 		s := newTestStream(t, &fakeCodecOptions{flushErr: errFakeEncoder, closeErr: errFakeClose})
+		writeSamples(t, s, aacFrame, testEpoch)
 		err := s.Close()
 		require.Error(t, err)
 		require.ErrorIs(t, err, errFakeEncoder)
@@ -1031,28 +1035,235 @@ func TestOversizedAccessUnitIsRejected(t *testing.T) {
 	assert.Contains(t, err.Error(), "access unit")
 }
 
-// TestPersistentSourceSlownessIsObservable: the drift absorber deliberately
-// hides a steady clock difference, which also hides a source that keeps
-// delivering less audio than real time. Stats must expose the accumulated
-// correction so that case is diagnosable rather than silent.
-func TestPersistentSourceSlownessIsObservable(t *testing.T) {
-	t.Parallel()
-
-	s := newTestStream(t, &fakeCodecOptions{frameSizes: []int{aacFrame}})
-
-	// 90 ms of audio per 100 ms of wall clock.
-	const chunk = testRate / 10
-	at := testEpoch
-	for range 200 {
-		writeSamples(t, s, chunk*9/10, at)
-		at = at.Add(100 * time.Millisecond)
+// requirePacedPDT feeds chunks of chunk samples, one every pace, and requires
+// each segment to carry the capture time of its first sample. A pace other than
+// the chunk's own duration models a source whose clock is off, or one that
+// loses audio.
+func requirePacedPDT(t *testing.T, s *Stream, chunk, chunks int, pace, tolerance time.Duration) {
+	t.Helper()
+	for i := range chunks {
+		writeSamples(t, s, chunk, testEpoch.Add(time.Duration(i)*pace))
 	}
 
-	st := s.Stats()
-	assert.Zero(t, st.Discontinuities,
-		"steady slowness is absorbed rather than reported as a stall, by design")
-	assert.Greater(t, st.DriftCorrection, time.Second,
-		"the absorbed correction must be observable, or sustained audio loss is invisible")
+	segs := s.segments.retained()
+	require.NotEmpty(t, segs)
+	sample := 0
+	for _, seg := range segs {
+		captured := sampleTime(sample % chunk).Add(time.Duration(sample/chunk) * pace)
+		require.WithinDuration(t, captured, seg.PDT, tolerance, "segment %d", seg.Seq)
+		sample += seg.Samples
+	}
+	assert.Equal(t, segs[len(segs)-1].PDT, s.Stats().LastSegmentPDT)
+}
+
+// TestClockErrorReachesProgramDateTime: a steady clock error is absorbed
+// without a break, and the published times follow it. Correcting only the
+// stall detector would leave every PDT short by the whole accumulated error.
+func TestClockErrorReachesProgramDateTime(t *testing.T) {
+	t.Parallel()
+
+	const chunks = 2 * 60 * 10 // two minutes
+
+	// Per chunk: 600 ppm, a 100 ppm crystal plus the fastest ntpd slew.
+	for name, clockError := range map[string]time.Duration{
+		"slow source": 60 * time.Microsecond,
+		"fast source": -60 * time.Microsecond,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newTestStreamWithWindow(t, &fakeCodecOptions{frameSizes: []int{aacFrame}}, testWideWindow)
+
+			requirePacedPDT(t, s, testRate/10, chunks, 100*time.Millisecond+clockError, 5*time.Millisecond)
+
+			st := s.Stats()
+			assert.Zero(t, st.Discontinuities, "clock error must not look like a stall")
+			assert.InDelta(t, clockError*chunks, st.DriftCorrection, float64(5*time.Millisecond),
+				"the absorbed correction must be observable")
+		})
+	}
+}
+
+// TestSteadyLossIsDeclared: a source that keeps losing a little audio never
+// takes one step large enough to look like a stall. Absorbing it as drift would
+// hide the loss, so it has to end in a break, with the published times never
+// further off than the stall threshold.
+func TestSteadyLossIsDeclared(t *testing.T) {
+	t.Parallel()
+
+	const maxStallGap = 50 * time.Millisecond
+	s, err := New(&Config{
+		Codec:       newFakeCodec(&fakeCodecOptions{frameSizes: []int{aacFrame}}),
+		SampleRate:  testRate,
+		Channels:    testChannels,
+		WindowSize:  testWideWindow,
+		MaxStallGap: maxStallGap,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	// 0.2% is just above the 0.1% that counts as clock error. An access unit
+	// that spans a break belongs to the segment after it.
+	const tolerance = maxStallGap + aacFrame*time.Second/testRate
+	requirePacedPDT(t, s, testRate/10, 1200, 100*time.Millisecond+200*time.Microsecond, tolerance)
+
+	assert.Positive(t, s.Stats().Discontinuities, "steady audio loss must be declared")
+}
+
+// TestBacklogAfterAStallIsNotAnotherStall: a source that stamps audio on arrival
+// delivers it faster than time passes while it catches up. Only the stall
+// itself may be declared, and audio lost later must still be.
+func TestBacklogAfterAStallIsNotAnotherStall(t *testing.T) {
+	t.Parallel()
+
+	// A partial correction keeps up with short writes and not with long ones.
+	for _, interval := range []time.Duration{20 * time.Millisecond, 500 * time.Millisecond} {
+		t.Run(interval.String(), func(t *testing.T) {
+			t.Parallel()
+			s := newTestStreamWithWindow(t, &fakeCodecOptions{frameSizes: []int{aacFrame}}, testWideWindow)
+
+			feed := func(from, to time.Duration, arrival func(at time.Duration) time.Duration) {
+				samples := int(interval * testRate / time.Second)
+				for at := from; at < to; at += interval {
+					writeSamples(t, s, samples, testEpoch.Add(arrival(at)))
+				}
+			}
+
+			feed(0, 10*time.Second, func(at time.Duration) time.Duration { return at })
+			// Six seconds without a write, then the backlog at five times real
+			// time, in uneven clumps.
+			feed(10*time.Second, 30*time.Second, func(at time.Duration) time.Duration {
+				caughtUp := 16*time.Second + (at-10*time.Second)/5
+				return max(at, caughtUp.Truncate(100*time.Millisecond))
+			})
+			assert.Equal(t, uint64(1), s.Stats().Discontinuities, "the backlog is not missing any audio")
+
+			feed(33*time.Second, 40*time.Second, func(at time.Duration) time.Duration { return at })
+			assert.Equal(t, uint64(2), s.Stats().Discontinuities, "three lost seconds after a backlog must be declared")
+		})
+	}
+}
+
+// TestShortestWritesAreCorrected: one sample at the highest rate lasts less than
+// a microsecond, so its share of the correction is a fraction of a nanosecond.
+func TestShortestWritesAreCorrected(t *testing.T) {
+	t.Parallel()
+
+	s, err := New(&Config{
+		Codec:      newFakeCodec(&fakeCodecOptions{frameSizes: []int{aacFrame}}),
+		SampleRate: MaxSampleRate,
+		Channels:   testChannels,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	// Audio falling behind by 1%, ten times what counts as drift.
+	const samples = 100_000
+	const second = time.Second + 10*time.Millisecond
+	for i := range samples {
+		writeSamples(t, s, 1, testEpoch.Add(time.Duration(i)*second/MaxSampleRate))
+	}
+
+	limit := samples * time.Millisecond / MaxSampleRate
+	assert.InDelta(t, limit, s.Stats().DriftCorrection, float64(limit/100))
+}
+
+// TestDriftCorrectionIsSpreadOverSegments: one Write can earn more correction
+// than a short segment may carry. Charged to the first cut, it would make the
+// published time jump, or move it backwards.
+func TestDriftCorrectionIsSpreadOverSegments(t *testing.T) {
+	t.Parallel()
+
+	for name, offset := range map[string]time.Duration{
+		"early": -500 * time.Millisecond,
+		"late":  500 * time.Millisecond,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// The second access unit does not fit next to the first, so the first cut
+			// is a segment of one short unit.
+			s := newTestStreamWithWindow(t, &fakeCodecOptions{frameSizes: []int{aacFrame, testRate * 2}}, testWideWindow)
+
+			writeSamples(t, s, aacFrame, testEpoch)
+			writeSamples(t, s, testRate*30, sampleTime(aacFrame).Add(offset))
+
+			assert.Zero(t, s.Stats().Discontinuities)
+			assert.Equal(t, offset > 0, s.Stats().DriftCorrection > 0)
+			segs := s.segments.retained()
+			require.Greater(t, len(segs), 1)
+			assert.Equal(t, testEpoch, segs[0].PDT, "audio that already arrived keeps its time")
+			for i, seg := range segs[1:] {
+				prev := segs[i]
+				assert.WithinDuration(t, prev.PDT.Add(prev.Duration), seg.PDT, prev.Duration/1000,
+					"segment %d", seg.Seq)
+			}
+
+			// What is still pending belongs to the old timeline, not to the next one.
+			require.NotZero(t, s.pendingDrift)
+			resume := testEpoch.Add(time.Hour)
+			writeSamples(t, s, testRate*5, resume)
+			segs = s.segments.retained()
+			i := slices.IndexFunc(segs, func(seg Segment) bool { return seg.Discontinuity })
+			require.Positive(t, i)
+			require.Less(t, i+1, len(segs))
+			assert.Equal(t, resume, segs[i].PDT)
+			assert.Equal(t, resume.Add(segs[i].Duration), segs[i+1].PDT)
+		})
+	}
+}
+
+// TestTimelineIgnoresMonotonicClock: Sub compares monotonic readings when both
+// times carry one, which hides a step of the wall clock. Go offers no way to
+// build a stepped time, so this pins the precondition: the timeline never keeps
+// a monotonic reading, whether it anchors, advances or re-anchors.
+func TestTimelineIgnoresMonotonicClock(t *testing.T) {
+	t.Parallel()
+
+	s := newTestStreamWithWindow(t, &fakeCodecOptions{frameSizes: []int{aacFrame}}, testWideWindow)
+
+	now := time.Now()
+	require.NotEqual(t, now.Round(0), now, "the input must carry a monotonic reading")
+
+	for _, offset := range []time.Duration{0, time.Hour, -time.Hour} {
+		writeSamples(t, s, testRate*3, now.Add(offset))
+		assert.Equal(t, s.nextSampleTime.Round(0), s.nextSampleTime)
+	}
+	assert.Equal(t, uint64(2), s.Stats().Discontinuities)
+	for _, seg := range s.segments.retained() {
+		assert.Equal(t, seg.PDT.Round(0), seg.PDT, "segment %d", seg.Seq)
+	}
+}
+
+// TestStallBeforeFirstSegmentOnlyReanchors: with nothing published there is
+// nothing for the first segment to be discontinuous with.
+func TestStallBeforeFirstSegmentOnlyReanchors(t *testing.T) {
+	t.Parallel()
+
+	s := newTestStreamWithWindow(t, &fakeCodecOptions{frameSizes: []int{aacFrame}}, testWideWindow)
+
+	writeSamples(t, s, aacFrame-1, testEpoch) // held by the encoder
+	resume := testEpoch.Add(5 * time.Second)
+	writeSamples(t, s, testRate*4, resume)
+
+	segs := s.segments.retained()
+	require.NotEmpty(t, segs)
+	assert.False(t, segs[0].Discontinuity)
+	assert.Equal(t, resume, segs[0].PDT)
+	assert.Zero(t, s.Stats().Discontinuities)
+}
+
+// TestCloseWithoutAudioPublishesNothing: an encoder with lookahead emits its
+// priming when flushed, which would become a segment with no capture time.
+func TestCloseWithoutAudioPublishesNothing(t *testing.T) {
+	t.Parallel()
+
+	var enc *fakeEncoder
+	s := newTestStream(t, &fakeCodecOptions{tailSamples: aacFrame, captured: &enc})
+	require.NoError(t, s.Write(nil, testEpoch))
+	require.NoError(t, s.Close())
+
+	assert.Zero(t, s.Stats().Segments)
+	assert.Contains(t, s.Playlist(), "#EXT-X-ENDLIST")
+	assert.True(t, enc.closed, "the encoder must still be released")
 }
 
 // errFakeSegment is returned by a stream whose segment flush is made to fail.

@@ -118,13 +118,14 @@ cut before they would exceed it, never after.
 
 **Wall-clock honesty.** Each `Write` carries the capture time of its first
 sample. Small divergence between the source's sample clock and wall clock is
-absorbed gradually (a commodity 100 ppm crystal would otherwise look like a
-stall within hours); a divergence beyond `MaxStallGap` means real audio is
-missing, so the stream closes out the segment, declares `EXT-X-DISCONTINUITY`
-with a stable `EXT-X-DISCONTINUITY-SEQUENCE`, and re-anchors
-`EXT-X-PROGRAM-DATE-TIME` to the time that actually arrived. A monitoring
-system replaying the stream sees the gap instead of a silently shifted
-timeline.
+absorbed gradually, at up to 0.1% (a commodity 100 ppm crystal would otherwise
+look like a stall within hours), and the published times follow it. When a gap,
+steady loss or a step of the system clock puts audio and wall clock more than
+`MaxStallGap` apart, the stream closes out the segment, declares
+`EXT-X-DISCONTINUITY` with a stable `EXT-X-DISCONTINUITY-SEQUENCE`, and
+re-anchors `EXT-X-PROGRAM-DATE-TIME` to the time that actually arrived. A
+monitoring system replaying the stream sees the gap instead of a silently
+shifted timeline.
 
 **Failures latch.** If the encoder or container ever rejects audio, the
 timeline can no longer be reconciled with what was consumed, so the stream
