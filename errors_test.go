@@ -100,3 +100,54 @@ func TestNewReportsBothErrorsWhenEncoderCloseAlsoFails(t *testing.T) {
 	require.ErrorIs(t, err, errFakeEncoder, "the original failure must be reported")
 	require.ErrorIs(t, err, errFakeClose, "the cleanup failure must also be reported")
 }
+
+// TestPanicInWriteLatchesTheStream: a panic leaves the timeline ahead of the
+// audio that was encoded, just as an error does.
+func TestPanicInWriteLatchesTheStream(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name      string
+		failAfter int
+		failCut   bool
+		stall     time.Duration
+	}{
+		{name: "in the encoder", failAfter: 60},
+		{name: "in the cut before a break", failCut: true, stall: 5 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var enc *fakeEncoder
+			// With flushErr set, Close fails if it flushes the encoder.
+			s := newTestStream(t, &fakeCodecOptions{failAfter: tt.failAfter, panics: true, flushErr: errFakeClose, captured: &enc})
+			writeSamples(t, s, testRate, testEpoch)
+			if tt.failCut {
+				s.appendSegment = func([]byte) ([]byte, error) { panic(errFakeEncoder) }
+			}
+
+			at := sampleTime(testRate).Add(tt.stall)
+			require.PanicsWithValue(t, errFakeEncoder, func() { _ = s.Write(silence(testRate, testChannels), at) })
+
+			assert.True(t, s.Stats().Failed)
+			require.ErrorIs(t, s.Write(silence(testRate, testChannels), at.Add(time.Second)), ErrFailed)
+			require.NoError(t, s.Close(), "Close must not flush an encoder that panicked")
+			assert.True(t, enc.closed, "the encoder must be released")
+		})
+	}
+}
+
+// TestPanicInFlushStillEndsTheStream: the caller of Close gets the panic, but the
+// encoder is released and clients stop polling.
+func TestPanicInFlushStillEndsTheStream(t *testing.T) {
+	t.Parallel()
+
+	var enc *fakeEncoder
+	s := newTestStream(t, &fakeCodecOptions{flushErr: errFakeEncoder, panics: true, captured: &enc})
+	writeSamples(t, s, testRate, testEpoch)
+
+	require.PanicsWithValue(t, errFakeEncoder, func() { _ = s.Close() })
+	assert.True(t, enc.closed, "the encoder must be released")
+	assert.Contains(t, s.Playlist(), "#EXT-X-ENDLIST")
+	assert.False(t, s.Stats().Failed, "Failed is about Write, as after an error from Flush")
+	assert.NoError(t, s.Close(), "a second Close has nothing left to do")
+}

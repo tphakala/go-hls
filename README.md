@@ -131,8 +131,8 @@ interval between bursts and is longer than any packet. Audio that is ahead of
 the clock can hide a loss, and long writes, bursts or late audio can hide a step
 of the clock; the documentation of `Stream.Write` has the limits.
 
-**Failures latch.** If the encoder or container ever rejects audio, the
-timeline can no longer be reconciled with what was consumed, so the stream
+**Failures latch.** If the encoder or container ever rejects audio or panics,
+the timeline can no longer be reconciled with what was consumed, so the stream
 refuses further writes (wrapping `hls.ErrFailed`) rather than continuing with a
 silently corrupted timeline. Tear it down and build a new one; `Close` is
 idempotent and safe on every path.

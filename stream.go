@@ -151,7 +151,8 @@ type Stats struct {
 	// more also shows up in Discontinuities.
 	DriftCorrection time.Duration
 
-	// Failed reports that an encode error has latched the stream unusable.
+	// Failed reports that a Write failed or panicked and latched the stream
+	// unusable. A failure in Close is reported only to its caller.
 	Failed bool
 }
 
@@ -341,17 +342,17 @@ func New(cfg *Config) (*Stream, error) {
 
 	writerCfg, err := cfg.Codec.WriterConfig(encCfg, enc)
 	if err != nil {
-		return nil, closeEncoderAndWrap(enc, err, cfg.Codec.Name)
+		return nil, closeEncoder(enc, err, cfg.Codec.Name)
 	}
 
 	initSeg, err := m4a.InitSegment(writerCfg)
 	if err != nil {
-		return nil, closeEncoderAndWrap(enc, err, cfg.Codec.Name)
+		return nil, closeEncoder(enc, err, cfg.Codec.Name)
 	}
 
 	frag, err := m4a.NewFragmentWriter(writerCfg)
 	if err != nil {
-		return nil, closeEncoderAndWrap(enc, err, cfg.Codec.Name)
+		return nil, closeEncoder(enc, err, cfg.Codec.Name)
 	}
 
 	segmentDuration := cfg.SegmentDuration
@@ -376,11 +377,11 @@ func New(cfg *Config) (*Stream, error) {
 	// caller can act on.
 	switch {
 	case targetSamples < 1:
-		return nil, closeEncoderAndWrap(enc, fmt.Errorf(
+		return nil, closeEncoder(enc, fmt.Errorf(
 			"hls: %s at %d Hz is less than one sample per segment",
 			segmentDuration, cfg.SampleRate), cfg.Codec.Name)
 	case cfg.Codec.MaxFrameSamples > 0 && targetSamples < cfg.Codec.MaxFrameSamples:
-		return nil, closeEncoderAndWrap(enc, fmt.Errorf(
+		return nil, closeEncoder(enc, fmt.Errorf(
 			"hls: %s at %d Hz gives a %d-sample segment, smaller than codec %q's %d-sample access unit",
 			segmentDuration, cfg.SampleRate, targetSamples, cfg.Codec.Name, cfg.Codec.MaxFrameSamples),
 			cfg.Codec.Name)
@@ -428,11 +429,17 @@ func ceilSeconds(d time.Duration) int {
 	return secs
 }
 
-// closeEncoderAndWrap releases a half-built stream's encoder and wraps the
-// error that made it unusable. Without it a failure between constructing the
-// encoder and returning the Stream would leak whatever the encoder holds.
-func closeEncoderAndWrap(enc FrameEncoder, err error, codecName string) error {
-	if closeErr := enc.Close(); closeErr != nil {
+// closeEncoder releases the encoder and wraps the error that ended its use, if
+// any, together with the one from closing it. New needs it for every failure after
+// the encoder is built, which would otherwise leak whatever the encoder holds.
+func closeEncoder(enc FrameEncoder, err error, codecName string) error {
+	closeErr := enc.Close()
+	switch {
+	case err == nil && closeErr == nil:
+		return nil
+	case err == nil:
+		err = closeErr
+	case closeErr != nil:
 		err = fmt.Errorf("%w (also failed to close encoder: %w)", err, closeErr)
 	}
 	return fmt.Errorf("hls: codec %q: %w", codecName, err)
@@ -515,7 +522,8 @@ func (s *Stream) audioErr(err error) error {
 // An encode failure latches the stream: the timeline cannot be reconciled with
 // audio that was consumed but never encoded, so every later Write is refused
 // and the caller must tear the stream down rather than continue with a
-// silently shifted timeline.
+// silently shifted timeline. A panic in the codec latches it too, and is passed
+// on to the caller.
 func (s *Stream) Write(pcm []byte, ts time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -532,6 +540,15 @@ func (s *Stream) Write(pcm []byte, ts time.Time) error {
 	case len(pcm)%s.frameBytes != 0:
 		return validationErr("hls: PCM length %d is not a multiple of the %d-byte sample frame", len(pcm), s.frameBytes)
 	}
+
+	// From here on the timeline moves, so a write that does not complete has to
+	// latch the stream. Deferred, so that it covers a panic as well.
+	completed := false
+	defer func() {
+		if !completed {
+			s.failed.Store(true)
+		}
+	}()
 
 	samples := len(pcm) / s.frameBytes
 
@@ -551,9 +568,9 @@ func (s *Stream) Write(pcm []byte, ts time.Time) error {
 	s.lastTimestamp = ts
 
 	if err := s.enc.EncodeInterleaved(pcm, s.emit); err != nil {
-		s.failed.Store(true)
 		return fmt.Errorf("%w: codec %q: %w", ErrFailed, s.codecName, err)
 	}
+	completed = true
 	return nil
 }
 
@@ -622,11 +639,10 @@ func (s *Stream) syncTimeline(ts time.Time, length, driftLimit time.Duration) er
 	if s.pendingSamples > 0 {
 		if err := s.cutSegment(); err != nil {
 			// The container refused the segment, so the timeline cannot be
-			// closed out cleanly. Latch and surface it rather than reporting
-			// the write as successful: a caller that kept feeding would build
-			// every later segment on a timeline whose break was never
-			// published.
-			s.failed.Store(true)
+			// closed out cleanly. Surface it, which latches the stream, rather
+			// than reporting the write as successful: a caller that kept feeding
+			// would build every later segment on a timeline whose break was
+			// never published.
 			return fmt.Errorf("%w: %w", ErrFailed, err)
 		}
 	}
@@ -764,8 +780,10 @@ func (s *Stream) publishView(ended bool) {
 // segment, and marks the playlist ended so clients stop polling.
 //
 // Closing twice is not an error, so a caller can Close on a deferred cleanup
-// path without tracking whether an earlier error path already did.
-func (s *Stream) Close() error {
+// path without tracking whether an earlier error path already did. A panic in the
+// codec is passed on to the caller, after the encoder is closed and the playlist
+// has ended.
+func (s *Stream) Close() (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -788,24 +806,21 @@ func (s *Stream) Close() error {
 	// polling.
 	defer s.publishView(true)
 
-	// A stream that never got audio has nothing to flush. Its encoder may still
-	// emit priming, which would become a segment with no capture time.
-	var flushErr error
-	if s.started && !s.failed.Load() {
-		flushErr = s.enc.Flush(s.emit)
-		if flushErr == nil && s.pendingSamples > 0 {
-			flushErr = s.cutSegment()
-		}
-	}
+	// Deferred for the same reason: an encoder that panics in Flush must still be
+	// released.
+	defer func() { err = closeEncoder(s.enc, err, s.codecName) }()
 
-	closeErr := s.enc.Close()
-	switch {
-	case flushErr != nil && closeErr != nil:
-		return s.audioErr(fmt.Errorf("%w (also failed to close encoder: %w)", flushErr, closeErr))
-	case flushErr != nil:
-		return s.audioErr(flushErr)
-	case closeErr != nil:
-		return s.audioErr(closeErr)
+	// A stream that never got audio has nothing to flush. Its encoder may still
+	// emit priming, which would become a segment with no capture time. A failed
+	// stream must not publish audio its timeline does not cover.
+	if !s.started || s.failed.Load() {
+		return nil
+	}
+	if err := s.enc.Flush(s.emit); err != nil {
+		return err
+	}
+	if s.pendingSamples > 0 {
+		return s.cutSegment()
 	}
 	return nil
 }
