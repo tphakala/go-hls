@@ -1208,14 +1208,9 @@ func TestLeadOfABacklogFades(t *testing.T) {
 	writeArrivals(t, s, interval, 10*time.Second+stall, end, fast)
 	require.Equal(t, uint64(1), s.Stats().Discontinuities, "only the stall is a break")
 
-	segs := s.segments.listed
-	sample := 0
-	for _, seg := range segs[:len(segs)-1] {
-		sample += seg.Samples
-	}
-	captured := testEpoch.Add(fast(sampleTime(sample).Sub(testEpoch)))
 	// An access unit that spans the break belongs to the segment after it.
-	assert.WithinDuration(t, captured, segs[len(segs)-1].PDT, aacFrame*time.Second/testRate, "the published times must recover from the whole backlog")
+	last, captured := lastSegment(s)
+	assert.WithinDuration(t, testEpoch.Add(fast(captured)), last.PDT, aacFrame*time.Second/testRate, "the published times must recover from the whole backlog")
 	assert.InDelta(t, fast(end)-end-stall, s.Stats().DriftCorrection, float64(maxStallGap), "the correction must count the whole backlog")
 
 	// Less than the lead the backlog had.
@@ -1516,40 +1511,48 @@ func TestShortestWritesAreCorrected(t *testing.T) {
 	assert.InDelta(t, limit, s.Stats().DriftCorrection, float64(limit/100))
 }
 
-// TestDriftCorrectionIsSpreadOverSegments: one Write can earn more correction
-// than a short segment may carry. Charged to the first cut, it would make the
-// published time jump, or move it backwards.
+// TestDriftCorrectionIsSpreadOverSegments: one Write can leave more to correct
+// than the published times may move at one cut. Charged to the first cut, it would
+// make them jump, or move them back past the start of the segment before.
 func TestDriftCorrectionIsSpreadOverSegments(t *testing.T) {
 	t.Parallel()
 
-	for name, offset := range map[string]time.Duration{
-		"early": -500 * time.Millisecond,
-		"late":  500 * time.Millisecond,
+	for name, tt := range map[string]struct {
+		segment, offset time.Duration
+	}{
+		"early":               {2 * time.Second, -5 * time.Second},
+		"early, long segment": {10 * time.Second, -20 * time.Second},
+		"late":                {2 * time.Second, 500 * time.Millisecond},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			// The second access unit does not fit next to the first, so the first cut
 			// is a segment of one short unit.
-			s := newTestStreamWithWindow(t, &fakeCodecOptions{frameSizes: []int{aacFrame, testRate * 2}}, testWideWindow)
+			unit := int(tt.segment * testRate / time.Second)
+			s := newTestStreamWithConfig(t, &fakeCodecOptions{frameSizes: []int{aacFrame, unit}},
+				Config{SegmentDuration: tt.segment, WindowSize: testWideWindow})
 
 			writeSamples(t, s, aacFrame, testEpoch)
-			writeSamples(t, s, testRate*30, sampleTime(aacFrame).Add(offset))
+			writeSamples(t, s, testRate*30, sampleTime(aacFrame).Add(tt.offset))
 
 			assert.Zero(t, s.Stats().Discontinuities)
-			assert.Equal(t, offset > 0, s.Stats().DriftCorrection > 0)
+			assert.Equal(t, tt.offset > 0, s.Stats().DriftCorrection > 0)
 			segs := s.segments.listed
-			require.Greater(t, len(segs), 1)
+			require.Greater(t, len(segs), 2)
 			assert.Equal(t, testEpoch, segs[0].PDT, "audio that already arrived keeps its time")
+			pending := s.Stats().DriftCorrection
 			for i, seg := range segs[1:] {
 				prev := segs[i]
-				assert.WithinDuration(t, prev.PDT.Add(prev.Duration), seg.PDT, prev.Duration/1000,
-					"segment %d", seg.Seq)
+				limit := min(prev.Duration/20, 250*time.Millisecond)
+				step := min(max(pending, -limit), limit)
+				assert.Equal(t, prev.PDT.Add(prev.Duration+step), seg.PDT, "segment %d", seg.Seq)
+				pending -= step
 			}
 
 			// What is still pending belongs to the old timeline, not to the next one.
-			require.NotZero(t, s.pendingDrift)
+			require.Equal(t, tt.offset < 0, s.pendingDrift != 0)
 			resume := testEpoch.Add(time.Hour)
-			writeSamples(t, s, testRate*5, resume)
+			writeSamples(t, s, int(3*tt.segment*testRate/time.Second), resume)
 			segs = s.segments.listed
 			i := slices.IndexFunc(segs, func(seg Segment) bool { return seg.Discontinuity })
 			require.Positive(t, i)
@@ -1558,6 +1561,41 @@ func TestDriftCorrectionIsSpreadOverSegments(t *testing.T) {
 			assert.Equal(t, resume.Add(segs[i].Duration), segs[i+1].PDT)
 		})
 	}
+}
+
+// TestPublishedTimesRecoverFromABacklog: the published times are ahead by the
+// length of a backlog that follows a stall. All but the last MaxStallGap has to be
+// gone within minutes, also while a source clock that is 1% fast adds to it.
+func TestPublishedTimesRecoverFromABacklog(t *testing.T) {
+	t.Parallel()
+
+	const (
+		interval = 20 * time.Millisecond
+		stalled  = 3 * time.Second
+		resumed  = 9 * time.Second
+		end      = 3 * time.Minute
+	)
+	s := newTestStreamWithWindow(t, &fakeCodecOptions{frameSizes: []int{aacFrame}}, testWideWindow)
+
+	fast := func(at time.Duration) time.Duration { return at - at/100 }
+	writeArrivals(t, s, interval, 0, stalled, fast)
+	writeArrivals(t, s, interval, stalled, resumed, func(time.Duration) time.Duration { return fast(resumed) })
+	writeArrivals(t, s, interval, resumed, end, fast)
+	require.Equal(t, uint64(1), s.Stats().Discontinuities, "only the stall is a break")
+
+	last, captured := lastSegment(s)
+	assert.WithinDuration(t, testEpoch.Add(fast(captured)), last.PDT, s.maxStallGap+aacFrame*time.Second/testRate)
+}
+
+// lastSegment returns the newest segment and where in the audio it starts. The
+// playlist must still list every segment.
+func lastSegment(s *Stream) (seg Segment, at time.Duration) {
+	samples := 0
+	for _, seg = range s.segments.listed {
+		at = sampleTime(samples).Sub(testEpoch)
+		samples += seg.Samples
+	}
+	return seg, at
 }
 
 // TestTimelineIgnoresMonotonicClock: Sub compares monotonic readings when both

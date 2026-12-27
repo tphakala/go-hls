@@ -65,9 +65,8 @@ const (
 	defaultStallGapFraction = 2
 
 	// maxDriftDivisor sets how fast the timeline follows audio that runs behind
-	// or ahead of its timestamps, and how fast the published times follow any
-	// correction: by at most one thousandth of the audio it applies to (1000 ppm).
-	// Only a lead of more than MaxStallGap is cut down to that at once.
+	// or ahead of its timestamps: by at most one thousandth of the audio written
+	// (1000 ppm). Only a lead of more than MaxStallGap is cut down to that at once.
 	//
 	// Without a correction the projection only ever advances by sample count, so
 	// any difference between the source's sample clock and wall clock accumulates
@@ -80,6 +79,21 @@ const (
 	// behind faster than that is being lost, so its divergence has to keep
 	// growing until it reaches the stall threshold and is declared.
 	maxDriftDivisor = 1000
+
+	// publishedDriftDivisor and maxPublishedDrift limit how far one segment cut
+	// moves the published times to follow the corrections of the timeline: by at
+	// most 5% of the segment, and by no more than 250 ms. With two-second segments
+	// that makes up for five seconds in under two minutes.
+	//
+	// The limit can be this wide because maxDriftDivisor already keeps jitter of up
+	// to MaxStallGap out of the corrections. It is there because a correction
+	// backwards makes the time ranges of two segments overlap. The share starts
+	// every segment later than the one before it, however short that is. The
+	// absolute limit keeps the overlap of long segments well under a second, where
+	// the revision of RFC 8216 draws the line (draft-pantos-hls-rfc8216bis section
+	// 6.2.1).
+	publishedDriftDivisor = 20
+	maxPublishedDrift     = 250 * time.Millisecond
 )
 
 // Fails to compile if a MaxSegmentDuration segment at MaxSampleRate would not
@@ -523,9 +537,11 @@ func (s *Stream) audioErr(err error) error {
 // arrival.
 //
 // The published times run ahead too: by the length of a backlog that follows a
-// declared stall or starts the stream, which they recover by at most a thousandth
-// of each segment, and by up to the interval between bursts for as long as the
-// source sends in bursts.
+// declared stall or starts the stream, and by up to the interval between bursts
+// for as long as the source sends in bursts. They recover by up to 5% of each
+// segment, but no more than 250 ms, until they are MaxStallGap ahead. The rest
+// fades with the lead of the audio, so a source whose clock is more than a
+// thousandth fast keeps them ahead by MaxStallGap or more.
 //
 // Only the wall clock reading of ts is used, so setting the system clock forward
 // looks like a stall. Setting it back by more than MaxStallGap declares a
@@ -650,9 +666,9 @@ func (s *Stream) syncTimeline(ts time.Time, length, driftLimit time.Duration) er
 
 	// The timeline broke. Close out whatever belongs to the old one before
 	// re-anchoring, so the published segment keeps its correct duration and
-	// PDT. Note the encoder may still hold a partial access unit of pre-gap
-	// audio, which will be emitted into the first post-gap segment; the
-	// container has no way to represent a break inside an access unit.
+	// PDT. Note the encoder may still hold pre-gap audio, a partial access unit
+	// and any lookahead, which will be emitted into the first post-gap segment;
+	// the container has no way to represent a break inside an access unit.
 	if s.pendingSamples > 0 {
 		if err := s.cutSegment(); err != nil {
 			// The container refused the segment, so the timeline cannot be
@@ -751,10 +767,9 @@ func (s *Stream) cutSegment() error {
 	s.pendingBreak = false
 
 	// The next segment starts where this one ended, plus the drift corrected
-	// since the last cut. The limit applies again here, in both directions,
-	// because one Write can earn more correction than the segment it cuts may
-	// carry, and it is what keeps PDT moving forward.
-	driftLimit := duration / maxDriftDivisor
+	// since the last cut. What exceeds the limit waits for the next cuts: after a
+	// backlog it can be more than this segment is long, and PDT would step back.
+	driftLimit := min(duration/publishedDriftDivisor, maxPublishedDrift)
 	drift := min(max(s.pendingDrift, -driftLimit), driftLimit)
 	s.pendingDrift -= drift
 	s.lastSegmentPDT = s.segPDT
