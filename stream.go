@@ -147,10 +147,14 @@ type Config struct {
 	// stream declares a discontinuity. It also limits how far the timestamps may
 	// go back; see Write. Zero selects half the effective SegmentDuration.
 	//
-	// It should be no shorter than the interval between bursts if the source
-	// sends audio in bursts, and longer than a packet if the source splits
-	// packets into writes that each carry their own capture time. Otherwise audio
-	// that is not missing anything can declare discontinuities.
+	// For audio stamped on arrival, allow for late bursts as well as the usual
+	// interval between them. If a burst can arrive with the next one, start
+	// with about twice the interval. A limit of one interval can declare a
+	// discontinuity even when no audio is missing. A larger limit can hide
+	// a longer loss after early audio; see Write.
+	//
+	// If the source splits packets into writes that each carry their own
+	// capture time, keep MaxStallGap longer than a packet.
 	MaxStallGap time.Duration
 }
 
@@ -169,8 +173,9 @@ type Stats struct {
 
 	// LastSegmentPDT is the wall-clock start of the most recently cut segment,
 	// zero before the first cut. It follows the timestamps given to Write, so it
-	// jumps when the system clock is stepped. To see whether segments are still
-	// being cut, watch Segments, which only grows.
+	// jumps when the system clock is stepped. Between bursts it can be several
+	// segment durations old even on a healthy stream. To see whether segments
+	// are still being cut, watch Segments, which only grows.
 	LastSegmentPDT time.Time
 
 	// DriftCorrection is the total adjustment made to the projected sample clock
@@ -538,8 +543,10 @@ func (s *Stream) audioErr(err error) error {
 // is missing nothing and declares no discontinuity, as long as MaxStallGap fits
 // the source; see Config.MaxStallGap. The next write cuts its lead over the
 // timestamps to MaxStallGap, and the rest fades at the same rate unless more early
-// audio keeps it up. After a backlog, a loss is declared only when it exceeds what
-// is left of the lead by more than MaxStallGap. That can hide up to twice
+// audio keeps it up. With repeated bursts, the correction can change direction
+// within each burst, so the net adjustment can be much slower. After a backlog,
+// a loss is declared only when it exceeds what is left of the lead by more
+// than MaxStallGap. That can hide up to twice
 // MaxStallGap, and as much more as the last write is long if the source stamps on
 // arrival.
 //

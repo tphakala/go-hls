@@ -125,11 +125,15 @@ the system clock is stepped by more than that, the stream closes out the
 segment, declares `EXT-X-DISCONTINUITY` with a stable
 `EXT-X-DISCONTINUITY-SEQUENCE`, and re-anchors `EXT-X-PROGRAM-DATE-TIME` to the
 time that actually arrived. A monitoring system replaying the stream sees the
-gap instead of a silently shifted timeline. Audio that arrives in bursts, or as
-a backlog after a stall, is not a gap, as long as `MaxStallGap` covers the
-interval between bursts and is longer than any packet. Audio that is ahead of
-the clock can hide a loss, and long writes, bursts or late audio can hide a step
-of the clock; the documentation of `Stream.Write` has the limits.
+gap instead of a silently shifted timeline.
+
+For audio stamped on arrival, size `MaxStallGap` for late bursts. For example,
+if a client normally reads 10 seconds of audio at a time but sometimes picks
+up two bursts together, start with about 20 seconds. A 10-second limit can
+declare a discontinuity even though no audio was lost. The trade-off is that
+after a burst puts the audio ahead of the clock, a larger limit can hide a
+longer loss. Long writes, bursts or late audio can also hide a step of the
+clock. See `Config.MaxStallGap` and `Stream.Write` for the limits.
 
 **Failures latch.** If the encoder or container ever rejects audio or panics,
 the timeline can no longer be reconciled with what was consumed, so the stream
